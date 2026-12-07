@@ -16,7 +16,7 @@ systemctl --user restart revdesk
 ./bin/revdesk desk public-demo off
 ```
 
-`origin/main` is the source of truth. The primary checkout is fast-forward only, not a merge target. Test a PR with `revdesk desk deploy` (worktree + systemd drop-in). Details: [docs/runbook/server.md](docs/runbook/server.md).
+`origin/main` is the source of truth. The primary checkout on the Linux box is fast-forward only, not a merge target. Test a branch with `revdesk desk deploy` (worktree + systemd drop-in). Details: [docs/runbook/server.md](docs/runbook/server.md).
 
 From the repo root without systemd: `npm install && npm run dev`. Stop the unit first so the two do not fight over `:5173`.
 
@@ -93,7 +93,11 @@ Fixture for acceptance: `fixtures/tiny-gom`.
 
 Sample section bodies in `data/` and `fixtures/` are **practice** text (lorem ipsum). Real company manuals go into a private library outside this repo (see [`corpus/README.md`](corpus/README.md)); never commit them. Parser-training PDFs go in `corpus/` (gitignored).
 
-Nimbl-shaped samples `gom-lep` (LEP GOM) and `tp` (training program) keep the supplier’s section map; bodies are lorem. Record of Revisions, List of Effective Pages/Sections, and Table of Contents are automatically managed — not author pages. Classify a corpus PDF with `revdesk ingest classify <pdf>`. Bring a book onto the desk with `revdesk ingest <file>` or the Ingest dialog; add `--practice` (the dialog's practice copy) to keep the section map with placeholder text. Bringing in the source text is not built yet, and it never goes into this sample library. Point the desk at the dummy library with `revdesk config set remote https://github.com/fearjet44/test-manual-repo.git` (`~/.config/revdesk/config.yaml`).
+Nimbl-shaped samples `gom-lep` (LEP GOM) and `tp` (training program) keep the supplier’s section map; bodies are lorem. Record of Revisions, List of Effective Pages/Sections, and Table of Contents are automatically managed — not author pages. Classify a corpus PDF with `revdesk ingest classify <pdf>`. `.docx` source-text ingest (with completeness gate and LEP-to-ledger copy) is supported for private libraries via `revdesk ingest <file.docx>` or the Ingest dialog; add `--practice` (with a PDF or `.txt` export) to keep the section map with placeholder text. Real operator prose still never enters the in-repo sample library. Point the desk at the dummy library with `revdesk config set remote https://github.com/fearjet44/test-manual-repo.git` (`~/.config/revdesk/config.yaml`).
+
+## Roadmap
+
+Backlog, milestones, and platform direction (including retiring Tauri in favor of a Quickshell prototype on Omarchy and a stem-to-stern Rust port) are tracked in [GitHub Milestones](https://github.com/fearjet44/revdesk/milestones) and [GitHub Issues](https://github.com/fearjet44/revdesk/issues). Architectural locks live in [`docs/plan/`](docs/plan/).
 
 ## License
 

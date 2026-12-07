@@ -154,7 +154,7 @@ That writes `~/.config/systemd/user/revdesk.service.d/tree.conf` (`WorkingDirect
 ./bin/revdesk desk origin
 ```
 
-Deletes the drop-in, `git pull --ff-only` in the primary checkout, and restarts. Refuses if primary is dirty — commit or discard; do not stash as part of deploy. Prompt: `docs/handoffs/multi-agent-on-local-disk.md`.
+Deletes the drop-in, `git pull --ff-only` in the primary checkout, and restarts. Refuses if primary is dirty — commit or discard; do not stash as part of deploy.
 
 ## Launch model
 

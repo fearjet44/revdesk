@@ -21,9 +21,9 @@ journalctl --user -u revdesk -f
 
 That runs `vite`. Open **http://127.0.0.1:5173**. Restart the unit after a debug change that needs a full Vite process (not just HMR).
 
-### Deploy a PR from a worktree
+### Deploy a branch from a worktree
 
-`origin/main` is the source of truth. `~/Work/revdesk` is the default live desk (fast-forward only from origin). It is **not** a merge target. Cloud and local agents both land via GitHub PR.
+`origin/main` is the source of truth. `~/Work/revdesk` is the default live desk (fast-forward only from origin). It is **not** a merge target.
 
 To test a branch without merging it:
 
