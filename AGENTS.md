@@ -37,7 +37,7 @@ Follow the global solo-dev workflow (`~/.agents/AGENTS.md`) for `fearjet44/revde
 
 ### Repo orientation
 
-- **Platform & tooling:** `server/tools.ts`, `server/config.ts`, `server/standalone.ts`, `scripts/desk-deploy*`, `bin/`, `src/components/DoctorView.tsx`
+- **Platform & tooling:** `server/tools.ts`, `server/config.ts`, `server/standalone.ts`, `quickshell/**`, `scripts/desk-deploy*`, `scripts/revdesk-qs.sh`, `bin/`, `src/components/DoctorView.tsx`
 - **Ingest:** `server/ingest.ts`, `server/ingest/**`, `fixtures/ingest/`, `src/components/IngestDialog.tsx`, `scripts/slice6*`, `scripts/slice7*`, `scripts/ingest-*`
 - **Editor, print & figures:** `src/schema/**`, `src/components/**`, `server/print.ts`, `server/theme.ts`, `server/mermaid.ts`, `server/figures.ts`
 - **Control & git:** `server/repo.ts`, `server/git.ts`, `server/ledger.ts`, `server/managed.ts`, `server/diff.ts`, `server/marks.ts`, `data/` (sample library)
@@ -55,6 +55,7 @@ npm run test:slice7     # bind + ingest from file
 npm run test:ingest-docx # .docx ingest + completeness gate + LEP copy
 npm run test:slice2 / test:slice3 / test:slice9 / test:slice10 / test:review
 npm run test:desk       # desk deploy drop-in / worktree tests
+npm run test:qs         # standalone --api-only + Quickshell QML checks
 npm run build && npm run build:server   # dist/ + dist-server/server.mjs
 ```
 

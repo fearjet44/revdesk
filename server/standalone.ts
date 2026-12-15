@@ -2,7 +2,7 @@
 // External shells or standalone launchers can run this as a loopback server
 // and point at the printed URL. Same handler as the dev plugin, so same API.
 //
-//   node --experimental-strip-types server/standalone.ts [--port 0] [--dist dist]
+//   node --experimental-strip-types server/standalone.ts [--port 0] [--dist dist] [--api-only]
 //
 // Env: REVDESK_APP_ROOT (repo or bundle resources), REVDESK_DATA (library),
 // REVDESK_EXIT_ON_STDIN_CLOSE=1 (sidecar mode).
@@ -36,11 +36,12 @@ function arg(name: string): string | undefined {
 const appRoot = path.resolve(
   process.env.REVDESK_APP_ROOT?.trim() || path.join(path.dirname(fileURLToPath(import.meta.url)), '..'),
 )
+const apiOnly = process.argv.includes('--api-only')
 const distDir = path.resolve(appRoot, arg('dist') ?? 'dist')
 const port = Number(arg('port') ?? 0)
 const api = createApiHandler(appRoot)
 
-if (!existsSync(path.join(distDir, 'index.html'))) {
+if (!apiOnly && !existsSync(path.join(distDir, 'index.html'))) {
   console.error(`revdesk: no built UI at ${distDir} (run \`npm run build\`).`)
   process.exit(1)
 }
@@ -55,6 +56,11 @@ function sendFile(res: ServerResponse, file: string): void {
 
 const server = createServer(async (req, res) => {
   if (await api(req, res)) return
+  if (apiOnly) {
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'Not found (API-only mode).' }))
+    return
+  }
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405).end()
     return

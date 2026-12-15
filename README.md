@@ -20,6 +20,8 @@ systemctl --user restart revdesk
 
 From the repo root without systemd: `npm install && npm run dev`. Stop the unit first so the two do not fight over `:5173`.
 
+Native Quickshell prototype on Omarchy (Wayland/Hyprland): `npm run qs` (details: [quickshell/README.md](quickshell/README.md)).
+
 Standalone server & prerequisites (macOS, Linux, Windows): see [docs/runbook/server.md](docs/runbook/server.md).
 
 ## CLI

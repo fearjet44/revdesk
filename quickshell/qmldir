@@ -1,0 +1,10 @@
+singleton Theme 1.0 Theme.qml
+Backend 1.0 Backend.qml
+StatusBadge 1.0 StatusBadge.qml
+DeskButton 1.0 DeskButton.qml
+HomeView 1.0 HomeView.qml
+ManualView 1.0 ManualView.qml
+SectionView 1.0 SectionView.qml
+ChangeView 1.0 ChangeView.qml
+IssueView 1.0 IssueView.qml
+DoctorView 1.0 DoctorView.qml

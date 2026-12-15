@@ -12,6 +12,7 @@
     "build": "tsc -b && vite build",
     "build:server": "vite build --config vite.server.config.ts",
     "serve": "node --experimental-strip-types server/standalone.ts",
+    "qs": "bash scripts/revdesk-qs.sh",
     "lint": "oxlint",
     "preview": "vite preview",
     "revdesk": "node --experimental-strip-types cli/revdesk.ts",
@@ -26,6 +27,7 @@
     "test:slice10": "bash scripts/slice10-acceptance.sh",
     "test:review": "bash scripts/review-comments-check.sh",
     "test:desk": "node --test scripts/desk-deploy.test.mjs",
+    "test:qs": "node --experimental-strip-types scripts/qs-check.ts",
     "test:instrument": "node --experimental-strip-types scripts/instrument-bytes-check.ts"
   },
   "dependencies": {
