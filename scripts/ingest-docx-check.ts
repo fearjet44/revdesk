@@ -8,7 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse as parseYaml } from 'yaml'
 import { parseBody, splitFrontmatter, type JSONContent } from '../src/schema/markdown.ts'
-import { applyIngest, classifySource } from '../server/ingest.ts'
+import { applyIngest, classifySource, classifyUpload } from '../server/ingest.ts'
 import { lepDate, lepRevision, rawTextOf, roundTrips, walkDocx, type DocxLeaf, type DocxNode } from '../server/ingest/docx.ts'
 import { bag, formatReportSummary, overlap, tokens, type ImportReport } from '../server/ingest/report.ts'
 import { Repo, RepoError } from '../server/repo.ts'
@@ -101,6 +101,30 @@ try {
     JSON.stringify(bodySections) === JSON.stringify(['A@A-1', 'E-I@E-I-1', 'P@P-1', 'C@AC-1', 'D@AD-1']),
     bodySections.join(' '),
   )
+
+  // T2.4: upload preview returns the completeness & LEP report in memory before anything is written.
+  const uploadPreview = await classifyUpload('foobar-gom-practice.docx', readFileSync(FIXTURE))
+  check('classifyUpload (.docx) returns report before write', Boolean(uploadPreview.report) && listing(lib).length === 0)
+  check(
+    'classifyUpload (.docx) report matches completeness & LEP counts',
+    Boolean(
+      uploadPreview.report &&
+        uploadPreview.report.passed &&
+        uploadPreview.report.coverage.overall >= 0.98 &&
+        uploadPreview.report.lep.copied === 38 &&
+        uploadPreview.report.lep.held.length === 1 &&
+        uploadPreview.report.lep.revision_guessed.length === 1 &&
+        uploadPreview.report.pages.unpaginated.length === 4 &&
+        uploadPreview.report.pages.start_unknown.join(' ') === 'gom-toc gom-lep' &&
+        uploadPreview.report.dropped_lines.length > 0 &&
+        Array.isArray(uploadPreview.report.repeated_lines),
+    ),
+  )
+  const txtPreview = await classifyUpload(
+    'nimbl-lep.txt',
+    readFileSync(path.join(ROOT, 'fixtures', 'ingest', 'samples', 'nimbl-lep.txt')),
+  )
+  check('classifyUpload (.txt) returns report null', txtPreview.report === null)
 
   const result = await applyIngest({ file: FIXTURE }, lib)
   const report = result.report as ImportReport

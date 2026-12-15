@@ -345,10 +345,25 @@ function guessTheme(
   }
 }
 
-export async function classifyUpload(filename: string, bytes: Buffer): Promise<IngestClassification> {
+export type IngestUploadPreview = IngestClassification & {
+  /** Completeness & LEP copy report for a `.docx` upload, computed in memory before writing. */
+  report: ImportReport | null
+}
+
+export async function classifyUpload(filename: string, bytes: Buffer): Promise<IngestUploadPreview> {
+  if (isDocx(filename)) {
+    const model = await readDocx(bytes)
+    const classification = classifyDocxText(model.raw, filename)
+    const catalog = catalogFromClassification(classification)
+    const { report } = await walkAndReportDocx(model, bytes, filename, classification, catalog, { acceptGaps: false })
+    const revision = classification.revision.label
+      ? classification.revision
+      : { number: catalog.revision.number, date: catalog.revision.date, label: catalog.revision.label }
+    return { ...classification, revision, report }
+  }
   const source = materializeSource({ filename, bytes })
   try {
-    return await classifySource(source.path, source.filename)
+    return { ...(await classifySource(source.path, source.filename)), report: null }
   } finally {
     if (source.cleanup) rmSync(source.cleanup, { recursive: true, force: true })
   }
@@ -523,24 +538,14 @@ async function applySource(input: IngestApplyInput, dataRoot: string): Promise<I
       )
     }
 
-    const walk = await walkDocx(model.doc, { sections: classification.sections })
-    applyWalkToCatalog(catalog, classification, walk, source.filename)
-    const lep = copyLep(catalog, walk)
-    input.beforeReport?.(walk.leaves)
-
-    const prefix = idPrefix(catalog.id)
-    const bodies = walk.leaves.map((leaf, index) => {
-      const markdown = leaf.managed || !leaf.doc.content?.length ? '' : serializeBody(leaf.doc)
-      if (markdown && !roundTrips(leaf.doc)) {
-        throw new RepoError(
-          5,
-          `Leaf ${leafId(prefix, catalog.leaves[index])} would not read back the same in the editor. Nothing was written.`,
-        )
-      }
-      return markdown
-    })
-
-    const report = buildImportReport(catalog, walk, lep, bodies, model, source.filename, bytes, input.accept_gaps === true)
+    const { walk, lep, bodies, report } = await walkAndReportDocx(
+      model,
+      bytes,
+      source.filename,
+      classification,
+      catalog,
+      { beforeReport: input.beforeReport, acceptGaps: input.accept_gaps === true },
+    )
     const problem = gateProblem(report)
     if (problem && !report.accepted_gaps) throw new RepoError(2, problem)
 
@@ -594,6 +599,40 @@ async function applySource(input: IngestApplyInput, dataRoot: string): Promise<I
   } finally {
     if (source.cleanup) rmSync(source.cleanup, { recursive: true, force: true })
   }
+}
+
+async function walkAndReportDocx(
+  model: Awaited<ReturnType<typeof readDocx>>,
+  bytes: Buffer,
+  filename: string,
+  classification: IngestClassification,
+  catalog: IngestCatalog,
+  options: { beforeReport?: (leaves: DocxLeaf[]) => void; acceptGaps: boolean },
+): Promise<{
+  walk: Awaited<ReturnType<typeof walkDocx>>
+  lep: LepCopy
+  bodies: string[]
+  report: ImportReport
+}> {
+  const walk = await walkDocx(model.doc, { sections: classification.sections })
+  applyWalkToCatalog(catalog, classification, walk, filename)
+  const lep = copyLep(catalog, walk)
+  options.beforeReport?.(walk.leaves)
+
+  const prefix = idPrefix(catalog.id)
+  const bodies = walk.leaves.map((leaf, index) => {
+    const markdown = leaf.managed || !leaf.doc.content?.length ? '' : serializeBody(leaf.doc)
+    if (markdown && !roundTrips(leaf.doc)) {
+      throw new RepoError(
+        5,
+        `Leaf ${leafId(prefix, catalog.leaves[index])} would not read back the same in the editor. Nothing was written.`,
+      )
+    }
+    return markdown
+  })
+
+  const report = buildImportReport(catalog, walk, lep, bodies, model, filename, bytes, options.acceptGaps)
+  return { walk, lep, bodies, report }
 }
 
 function applyWalkToCatalog(

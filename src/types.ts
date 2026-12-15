@@ -229,6 +229,44 @@ export type IngestSectionPreview = {
   start: string | null
 }
 
+export type IngestLeafReport = {
+  id: string
+  title: string
+  kind: 'front' | 'section' | 'appendix'
+  coverage: number | null
+  source_words: number
+  matched_words: number
+  note?: string
+  unmatched: string[]
+}
+
+export type IngestImportReport = {
+  manual: string
+  source: { filename: string; sha256: string }
+  gate: { overall: number; leaf: number }
+  passed: boolean
+  accepted_gaps: boolean
+  coverage: { overall: number; source_words: number; matched_words: number }
+  leaves: IngestLeafReport[]
+  dropped_lines: Array<{ text: string; count: number; reason: 'page-label' | 'revision-footer' | 'blank-page' }>
+  repeated_lines: Array<{ text: string; count: number }>
+  managed: Array<{ id: string; title: string; managed: string; note: string; source_words: number; figures: number }>
+  bulletins: Array<{ id: string; title: string; note: string }>
+  flattened_cells: { count: number; by_leaf: Record<string, number> }
+  figures: { written: number; placeholders: Array<{ leaf: string; name: string; content_type: string; reason: string }> }
+  converted: { typed_numbers: number; callout_labels: number }
+  substituted: { asterisks: number; table_pipes: number; guarded_line_starts: number; marks_dropped: number }
+  lep: {
+    rows: number
+    unmatched_rows: string[]
+    copied: number
+    held: Array<{ slot: string; reason: string }>
+    revision_guessed: Array<{ slot: string; how: string }>
+  }
+  pages: { unpaginated: string[]; start_unknown: string[] }
+  ignored_elements: string[]
+}
+
 export type IngestPreview = {
   control_surface: string
   control_class_guess: string | null
@@ -237,6 +275,7 @@ export type IngestPreview = {
   revision: { number: number | null; date: string | null; label: string | null }
   sections: IngestSectionPreview[]
   source: { filename: string; pages: number | null }
+  report: IngestImportReport | null
 }
 
 export type IngestApplyResult = {
@@ -248,11 +287,7 @@ export type IngestApplyResult = {
   bodies: 'source' | 'practice'
   sections: number
   /** Completeness report for a book brought in with its text; null for a practice copy. */
-  report: {
-    passed: boolean
-    accepted_gaps: boolean
-    coverage: { overall: number; source_words: number; matched_words: number }
-  } | null
+  report: IngestImportReport | null
 }
 
 export type SectionFile = {
