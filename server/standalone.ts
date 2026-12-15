@@ -1,6 +1,6 @@
 // Revdesk without Vite: built UI (`dist/`) + `/api/*` on one loopback port.
-// The desktop shell (`src-tauri/`) runs this as its sidecar and points its
-// window at the printed URL. Same handler as the dev plugin, so same API.
+// External shells or standalone launchers can run this as a loopback server
+// and point at the printed URL. Same handler as the dev plugin, so same API.
 //
 //   node --experimental-strip-types server/standalone.ts [--port 0] [--dist dist]
 //
@@ -75,7 +75,7 @@ server.listen(port, '127.0.0.1', () => {
   console.log(`REVDESK_LISTENING http://127.0.0.1:${bound}/`)
 })
 
-// Under the desktop shell, stdin is a pipe it holds open; exit when it closes.
+// In sidecar mode, exit cleanly when the parent process closes stdin.
 if (process.env.REVDESK_EXIT_ON_STDIN_CLOSE === '1') {
   process.stdin.on('end', () => process.exit(0))
   process.stdin.resume()

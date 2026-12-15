@@ -1,6 +1,6 @@
 # Server runbook
 
-The Revdesk “server” is the Vite dev process. It serves the React desk and mounts the control API as middleware. The desktop app runs the same API from `server/standalone.ts` instead (`desktop.md`).
+The Revdesk “server” is either the Vite dev process (serving the React desk with the control API mounted as middleware) or `server/standalone.ts` (serving the built `dist/` UI and the same `/api/*` handler on loopback without Vite).
 
 ## Start
 
@@ -85,6 +85,26 @@ The plugin resolves the library per request from desk config (empty `remote` →
 `npm run preview` is a static file server only. It does **not** mount `/api`. Do not use it as the desk.
 
 `npm run build` typechecks and emits a static bundle. It does not start a control server.
+
+## Standalone server
+
+Run the built UI and `/api/*` together without Vite (or drive it as a loopback sidecar from another shell):
+
+```sh
+npm run build
+npm run serve            # node --experimental-strip-types server/standalone.ts
+```
+
+`npm run serve` prints `REVDESK_LISTENING <url>` on loopback (random port by default; pass `--port N` to pin one). It never takes `:5173`. Set `REVDESK_EXIT_ON_STDIN_CLOSE=1` to exit when a parent process closes stdin. `npm run build:server` emits a single-file bundle at `dist-server/server.mjs`.
+
+## Prerequisites
+
+Revdesk uses local tools for PDF rendering and library operations (`revdesk doctor` or `/prerequisites` in the UI checks them):
+
+- **Node 22+**, **git**, **qpdf**, and **poppler** (`pdfinfo`, `pdftotext`, `pdffonts`), plus **Chrome / Chromium** (or **Edge** on Windows).
+- **macOS:** `brew install node git qpdf poppler` plus Google Chrome.
+- **Windows:** `winget install OpenJS.NodeJS.LTS`, `Git.Git`, `QPDF.QPDF`, `oschwartz10612.Poppler` (Edge ships with Windows). Per-user data lives under `%APPDATA%\revdesk\config.yaml` and `%LOCALAPPDATA%\revdesk\libraries\` (`XDG_CONFIG_HOME` / `XDG_DATA_HOME` override when set).
+- **Overrides:** `REVDESK_CHROME`, `REVDESK_GIT`, `REVDESK_QPDF`, `REVDESK_POPPLER_DIR`. If an override points at a missing file, Revdesk reports it missing rather than silently falling back to `PATH`.
 
 ## Health
 

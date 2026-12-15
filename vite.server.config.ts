@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 
-// One-file Node bundle of `server/standalone.ts` (yaml inlined) for the
-// desktop shell's release build. `npm run build:server` → dist-server/server.mjs.
+// One-file Node bundle of `server/standalone.ts` (dependencies inlined) for
+// standalone/sidecar runs. `npm run build:server` → dist-server/server.mjs.
 export default defineConfig({
   publicDir: false,
   build: {

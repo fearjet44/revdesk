@@ -20,7 +20,7 @@ systemctl --user restart revdesk
 
 From the repo root without systemd: `npm install && npm run dev`. Stop the unit first so the two do not fight over `:5173`.
 
-Windows: see [docs/runbook/desktop.md](docs/runbook/desktop.md).
+Standalone server & prerequisites (macOS, Linux, Windows): see [docs/runbook/server.md](docs/runbook/server.md).
 
 ## CLI
 
@@ -97,7 +97,7 @@ Nimbl-shaped samples `gom-lep` (LEP GOM) and `tp` (training program) keep the su
 
 ## Roadmap
 
-Backlog, milestones, and platform direction (including retiring Tauri in favor of a Quickshell prototype on Omarchy and a stem-to-stern Rust port) are tracked in [GitHub Milestones](https://github.com/fearjet44/revdesk/milestones) and [GitHub Issues](https://github.com/fearjet44/revdesk/issues). Architectural locks live in [`docs/plan/`](docs/plan/).
+Backlog, milestones, and platform direction (including the Quickshell prototype on Omarchy and a stem-to-stern Rust port) are tracked in [GitHub Milestones](https://github.com/fearjet44/revdesk/milestones) and [GitHub Issues](https://github.com/fearjet44/revdesk/issues). Architectural locks live in [`docs/plan/`](docs/plan/).
 
 ## License
 
