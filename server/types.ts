@@ -25,6 +25,7 @@ export type InstrumentType =
   | 'acceptance-letter'
   | 'third-party-letter'
   | 'internal-letter'
+  | 'not-on-file'
 
 export type InstrumentAuthority =
   | 'poi'
@@ -118,8 +119,8 @@ export type ChangeEvent = {
 export type InstrumentRecord = {
   type: InstrumentType
   authority: string
-  file: string
-  sha256: string
+  file: string | null
+  sha256: string | null
   dated: string
   reference?: string
 }

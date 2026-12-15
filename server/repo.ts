@@ -10,6 +10,7 @@ import {
 import path from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import {
+  formatPageRev,
   formatRevNumber,
   leafSlots,
   ledgerOnDisk,
@@ -283,7 +284,7 @@ export class Repo {
       section,
       pages: leafSlots(ledger, sectionId).map((page) => ({
         slot: page.slot,
-        rev: formatRevNumber(page.rev_page),
+        rev: formatPageRev(page.rev_page),
         dagger: page.dagger,
       })),
     }

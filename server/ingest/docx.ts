@@ -49,15 +49,23 @@ export async function readDocx(bytes: Buffer): Promise<DocxModel> {
   const ignored = result.messages
     .map((m) => m.message.match(/unrecognised element was ignored: (.+)$/i)?.[1])
     .filter((name): name is string => Boolean(name))
-  return { doc: captured, raw: await docxRawText(bytes), ignored }
+  return { doc: captured, raw: rawTextOf(captured), ignored }
+}
+
+/**
+ * Plain text of mammoth's document tree. Mirrors mammoth's `extractRawText`,
+ * except Word soft line breaks (`break`) emit `\n` instead of gluing adjacent words.
+ */
+export function rawTextOf(node: DocxNode): string {
+  if (node.type === 'text') return node.value ?? ''
+  if (node.type === 'tab') return '\t'
+  if (node.type === 'break') return '\n'
+  const tail = node.type === 'paragraph' ? '\n\n' : ''
+  return (node.children ?? []).map(rawTextOf).join('') + tail
 }
 
 export async function docxRawText(bytes: Buffer): Promise<string> {
-  try {
-    return (await mammoth.extractRawText({ buffer: bytes })).value
-  } catch (error) {
-    throw new RepoError(2, `This Word file could not be read: ${error instanceof Error ? error.message : String(error)}`)
-  }
+  return (await readDocx(bytes)).raw
 }
 
 /* ---------- Flattened blocks ---------- */
@@ -706,7 +714,13 @@ function lepSlots(drafts: DocxLeafDraft[], prefixes: Set<string>) {
   lep.blocks.forEach(collect)
 
   const take = (page: string, cells: { rev: string; date: string; group: string | null } | null) => {
-    if (isRoman(page)) {
+    const prevCover = out.cover.at(-1)
+    const continuesCover =
+      Boolean(prevCover) &&
+      /^[A-Za-z]$/.test(page) &&
+      prevCover!.length === 1 &&
+      page.toUpperCase().charCodeAt(0) === prevCover!.toUpperCase().charCodeAt(0) + 1
+    if (!continuesCover && isRoman(page) && !(page.length === 1 && /^[CDLM]$/i.test(page))) {
       if (!out.roman.includes(page)) out.roman.push(page)
     } else if (/^[A-Za-z]$/.test(page)) {
       if (!out.cover.includes(page)) out.cover.push(page)

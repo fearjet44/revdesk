@@ -284,10 +284,40 @@ function bookRev(manual: ManualRecord): string {
 
 /** `A-1`, `AC-4`, `E-I-9`: the whole prefix before the page number is one unit. */
 const LETTER_SLOT = /^([A-Za-z]+(?:-[A-Za-z])?)-(\d+)$/
+const VALID_ROMAN = /^(?=[ivxlcdm]+$)(?:m{0,3})(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/i
 
-export function slotFamily(slot: string): string {
-  if (/^[ivxlcdm]+$/i.test(slot)) return 'roman'
-  if (/^c$/i.test(slot) || /^cover$/i.test(slot) || /^[a-z]$/i.test(slot)) return 'cover'
+/**
+ * Valid Roman front-matter slot. Standalone high-value letters (`C`, `D`, `L`, `M`)
+ * are cover letters rather than Roman page 50/100/500/1000. Single `I`, `V`, `X`
+ * stay Roman unless listed in `coverSlots`.
+ */
+export function isRomanSlot(slot: string, coverSlots?: ReadonlySet<string>): boolean {
+  if (!slot) return false
+  if (coverSlots?.has(slot.toUpperCase())) return false
+  if (slot.length === 1) return /^[ivx]$/i.test(slot)
+  return VALID_ROMAN.test(slot)
+}
+
+export function isCoverSlot(slot: string, coverSlots?: ReadonlySet<string>): boolean {
+  if (!slot) return false
+  if (coverSlots?.has(slot.toUpperCase())) return true
+  if (/^cover$/i.test(slot)) return true
+  return /^[a-z]$/i.test(slot) && !isRomanSlot(slot)
+}
+
+function coverLetterRank(slot: string): number {
+  let n = 0
+  for (const ch of slot.toUpperCase()) {
+    const code = ch.charCodeAt(0)
+    if (code < 65 || code > 90) return 0
+    n = n * 26 + (code - 64)
+  }
+  return n
+}
+
+export function slotFamily(slot: string, coverSlots?: ReadonlySet<string>): string {
+  if (isCoverSlot(slot, coverSlots)) return 'cover'
+  if (isRomanSlot(slot, coverSlots)) return 'roman'
   const chapter = slot.match(/^(\d+)-(\d+)$/)
   if (chapter) return `ch-${chapter[1]}`
   const letter = slot.match(LETTER_SLOT)
@@ -295,22 +325,24 @@ export function slotFamily(slot: string): string {
   return `other-${slot}`
 }
 
-function slotGte(a: string, b: string): boolean {
-  return slotCompare(a, b) >= 0
+function slotGte(a: string, b: string, coverSlots?: ReadonlySet<string>): boolean {
+  return slotCompare(a, b, coverSlots) >= 0
 }
 
-export function slotCompare(a: string, b: string): number {
-  const left = slotRank(a)
-  const right = slotRank(b)
+export function slotCompare(a: string, b: string, coverSlots?: ReadonlySet<string>): number {
+  const left = slotRank(a, coverSlots)
+  const right = slotRank(b, coverSlots)
   if (left.family !== right.family) return left.family.localeCompare(right.family)
   if (left.a !== right.a) return left.a - right.a
   return left.b - right.b
 }
 
-export function slotRank(slot: string): { family: string; a: number; b: number } {
-  if (/^[ivxlcdm]+$/i.test(slot)) return { family: 'roman', a: romanToInt(slot), b: 0 }
-  if (/^c$/i.test(slot) || /^cover$/i.test(slot)) return { family: 'cover', a: 0, b: 0 }
-  if (/^[a-z]$/i.test(slot)) return { family: 'cover', a: slot.toUpperCase().charCodeAt(0), b: 0 }
+export function slotRank(slot: string, coverSlots?: ReadonlySet<string>): { family: string; a: number; b: number } {
+  if (isCoverSlot(slot, coverSlots)) {
+    if (/^cover$/i.test(slot)) return { family: 'cover', a: 0, b: 0 }
+    return { family: 'cover', a: coverLetterRank(slot), b: 0 }
+  }
+  if (isRomanSlot(slot, coverSlots)) return { family: 'roman', a: romanToInt(slot), b: 0 }
   const chapter = slot.match(/^(\d+)-(\d+)$/)
   if (chapter) return { family: `ch-${chapter[1]}`, a: Number(chapter[1]), b: Number(chapter[2]) }
   const letter = slot.match(LETTER_SLOT)

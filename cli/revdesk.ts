@@ -14,7 +14,7 @@ import {
 import { formatReportSummary } from '../server/ingest/report.ts'
 import { bindRemote, libraryInfo, resolveLibraryRoot } from '../server/config.ts'
 import { figureResolver } from '../server/figures.ts'
-import { type BookLedger } from '../server/ledger.ts'
+import { formatPageRev, type BookLedger } from '../server/ledger.ts'
 import { doctor, type DoctorReport } from '../server/tools.ts'
 import { renderIssuedPdf } from '../server/print.ts'
 import { parseDeskArgs, runDesk } from '../scripts/desk-deploy.mjs'
@@ -815,7 +815,7 @@ function formatLedger(ledger: BookLedger): string {
     const vis = leaf.pages.filter((page) => !page.omitted)
     lines.push(`${leaf.id}  ${leaf.scheme}  ${vis.length} face(s)  rev ${leaf.rev_content}`)
     for (const page of vis.slice(0, 6)) {
-      lines.push(`  ${page.slot}  R${page.rev_page}${page.dagger ? ' †' : ''}`)
+      lines.push(`  ${page.slot}  ${formatPageRev(page.rev_page)}${page.dagger ? ' †' : ''}`)
     }
     if (vis.length > 6) lines.push(`  … ${vis.length - 6} more`)
   }

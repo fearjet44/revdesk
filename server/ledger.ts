@@ -1,4 +1,12 @@
-import { inferStart, slotCompare, slotFamily, slotOwners, type ManagedLeafInput } from './managed.ts'
+import {
+  inferStart,
+  isCoverSlot,
+  isRomanSlot,
+  slotCompare,
+  slotFamily,
+  slotOwners,
+  type ManagedLeafInput,
+} from './managed.ts'
 import type { ControlSurface, ManualRecord, SectionSummary } from './types.ts'
 
 export type OverflowStyle = 'seq' | 'suffix'
@@ -54,7 +62,8 @@ export function nextSlot(
   letter: string | null,
 ): string {
   if (style === 'suffix') return nextSuffix(slot)
-  if (scheme === 'roman-front' || /^[ivxlcdm]+$/i.test(slot)) {
+  if (scheme === 'letter-cover') return nextCoverLetter(slot)
+  if (scheme === 'roman-front' || isRomanSlot(slot)) {
     const next = toRoman(romanToInt(slot) + 1)
     return /^[IVXLCDM]+$/.test(slot) ? next.toUpperCase() : next
   }
@@ -68,10 +77,28 @@ export function nextSlot(
   return nextSuffix(slot)
 }
 
+function nextCoverLetter(slot: string): string {
+  if (!/^[a-z]+$/i.test(slot) || /^cover$/i.test(slot)) return nextSuffix(slot)
+  const upper = slot === slot.toUpperCase()
+  const chars = slot.toUpperCase().split('')
+  let i = chars.length - 1
+  while (i >= 0) {
+    if (chars[i] !== 'Z') {
+      chars[i] = String.fromCharCode(chars[i].charCodeAt(0) + 1)
+      const out = chars.join('')
+      return upper ? out : out.toLowerCase()
+    }
+    chars[i] = 'A'
+    i -= 1
+  }
+  const out = `A${chars.join('')}`
+  return upper ? out : out.toLowerCase()
+}
+
 function nextSuffix(slot: string): string {
-  const match = slot.match(/^(.*?)([a-z])$/i)
-  if (match && /[a-z]$/i.test(slot) && !/^[ivxlcdm]+$/i.test(slot)) {
-    const letter = match[2].toLowerCase()
+  const match = slot.match(/^(.+?)([a-z])$/)
+  if (match && /\d/.test(match[1])) {
+    const letter = match[2]
     if (letter === 'z') return `${match[1]}aa`
     return `${match[1]}${String.fromCharCode(letter.charCodeAt(0) + 1)}`
   }
@@ -88,11 +115,17 @@ export function firstSlot(scheme: string, letter: string | null, fallback: strin
   return letter ? `${letter}-1` : '1-1'
 }
 
-export function schemeForLeaf(leaf: ManagedLeafInput, regions: Array<{ name: string; scheme: string }>): string {
+export function schemeForLeaf(
+  leaf: ManagedLeafInput,
+  regions: Array<{ name: string; scheme: string; slots?: string[] }>,
+): string {
   const start = leaf.lep_start || inferStart(leaf)
-  if (start && /^[ivxlcdm]+$/i.test(start)) return 'roman-front'
-  if (start && /^c$/i.test(start)) return 'letter-cover'
-  if (start && /^[a-z]$/i.test(start)) return 'letter-cover'
+  if (start) {
+    const region = regions.find((r) => r.slots?.some((s) => s.toLowerCase() === start.toLowerCase()))
+    if (region?.scheme === 'letter-cover' || region?.scheme === 'roman-front') return region.scheme
+  }
+  if (start && isCoverSlot(start)) return 'letter-cover'
+  if (start && isRomanSlot(start)) return 'roman-front'
   if (start && /^[A-Z]-/i.test(start) && !/^\d/.test(start)) return 'section-page'
   if (start && /^[A-Z]{1,2}(?:-[A-Z])?-\d/i.test(start)) return 'section-page'
   if (start && /^\d+-\d+$/.test(start)) return 'chapter-page'
@@ -235,12 +268,25 @@ export type LepAssignment = {
   start_unknown: string[]
 }
 
+function coverSlotSet(regions: Array<{ scheme: string; slots?: string[] }>): Set<string> {
+  const set = new Set<string>()
+  for (const region of regions) {
+    if (region.scheme !== 'letter-cover') continue
+    for (const slot of region.slots ?? []) set.add(slot.toUpperCase())
+  }
+  return set
+}
+
 /**
  * Copy LEP rows onto leaves. Within a SECTION group a slot belongs to the leaf with the greatest start
  * at or before it; a slot never goes to a leaf outside its group. Nothing is guessed: a row with no owner
  * is held, and a leaf with no start and no row stays unpaginated.
  */
-export function assignLepRows(rows: LepSourceRow[], leaves: ManagedLeafInput[]): LepAssignment {
+export function assignLepRows(
+  rows: LepSourceRow[],
+  leaves: ManagedLeafInput[],
+  coverSlots?: ReadonlySet<string>,
+): LepAssignment {
   const out: LepAssignment = { pages: new Map(), copied: [], held: [], unpaginated: [], start_unknown: [] }
   const seen = new Set<string>()
   const unique: LepSourceRow[] = []
@@ -253,28 +299,45 @@ export function assignLepRows(rows: LepSourceRow[], leaves: ManagedLeafInput[]):
     unique.push(row)
   }
 
-  // Each group's slots per family, as a rank interval, in LEP order.
+  // Carry any explicit cover slots plus contiguous alphabetical cover continuations (e.g. H -> I, U -> V, W -> X).
+  const cover = new Set<string>(coverSlots ?? [])
+  const lastCoverByGroup = new Map<string, string>()
   const groupKey = (row: LepSourceRow) => (row.group ?? '').replace(/\s+/g, ' ').trim().toUpperCase()
+  for (const row of unique) {
+    const key = groupKey(row)
+    const prev = lastCoverByGroup.get(key)
+    const continues =
+      Boolean(prev) &&
+      /^[A-Za-z]$/.test(row.slot) &&
+      prev!.length === 1 &&
+      row.slot.toUpperCase().charCodeAt(0) === prev!.toUpperCase().charCodeAt(0) + 1
+    if (continues) cover.add(row.slot.toUpperCase())
+    if (isCoverSlot(row.slot, cover) && /^[A-Za-z]$/.test(row.slot)) {
+      lastCoverByGroup.set(key, row.slot.toUpperCase())
+    }
+  }
+
+  // Each group's slots per family, as a rank interval, in LEP order.
   const runs: Array<{ key: string; family: string; min: string; max: string }> = []
   for (const row of unique) {
     const key = groupKey(row)
-    const family = slotFamily(row.slot)
+    const family = slotFamily(row.slot, cover)
     const run = runs.find((r) => r.key === key && r.family === family)
     if (!run) runs.push({ key, family, min: row.slot, max: row.slot })
     else {
-      if (slotCompare(row.slot, run.min) < 0) run.min = row.slot
-      if (slotCompare(row.slot, run.max) > 0) run.max = row.slot
+      if (slotCompare(row.slot, run.min, cover) < 0) run.min = row.slot
+      if (slotCompare(row.slot, run.max, cover) > 0) run.max = row.slot
     }
   }
   const starts = leaves.map((leaf) => ({ leaf, start: leaf.lep_start || inferStart(leaf) || null }))
   const runFor = (start: string) => {
-    const family = slotFamily(start)
+    const family = slotFamily(start, cover)
     const inFamily = runs.filter((r) => r.family === family)
     return (
-      inFamily.find((r) => slotCompare(r.min, start) <= 0 && slotCompare(start, r.max) <= 0) ??
+      inFamily.find((r) => slotCompare(r.min, start, cover) <= 0 && slotCompare(start, r.max, cover) <= 0) ??
       inFamily
-        .filter((r) => slotCompare(r.min, start) > 0)
-        .sort((a, b) => slotCompare(a.min, b.min))[0] ??
+        .filter((r) => slotCompare(r.min, start, cover) > 0)
+        .sort((a, b) => slotCompare(a.min, b.min, cover))[0] ??
       null
     )
   }
@@ -289,10 +352,10 @@ export function assignLepRows(rows: LepSourceRow[], leaves: ManagedLeafInput[]):
 
   const groupOf = new Map<string, string>()
   for (const row of unique) {
-    const candidates = (members.get(`${groupKey(row)}\u0000${slotFamily(row.slot)}`) ?? []).filter(
-      (m) => slotCompare(m.start, row.slot) <= 0,
+    const candidates = (members.get(`${groupKey(row)}\u0000${slotFamily(row.slot, cover)}`) ?? []).filter(
+      (m) => slotCompare(m.start, row.slot, cover) <= 0,
     )
-    const owner = candidates.sort((a, b) => slotCompare(a.start, b.start)).at(-1)
+    const owner = candidates.sort((a, b) => slotCompare(a.start, b.start, cover)).at(-1)
     if (!owner) {
       out.held.push({ slot: row.slot, reason: 'no leaf in its LEP group starts at or before this page' })
       continue
@@ -341,7 +404,7 @@ export function seedLedger(
   const regions = manual.pagination?.regions ?? []
 
   if (surface === 'lep' && options.lep?.length) {
-    const copy = assignLepRows(options.lep, leavesInput)
+    const copy = assignLepRows(options.lep, leavesInput, coverSlotSet(regions))
     const leaves: LedgerLeaf[] = sections.map((section, index) => {
       const input = leavesInput[index]
       const rev = parseRevNumber(section.rev_last_changed) || bookRev
@@ -447,26 +510,34 @@ export function parseLedger(raw: unknown, fallback: BookLedger): BookLedger {
  * slots after it that the leaf before it held (greatest start at or before the slot owns it).
  */
 function placeNewStarts(leaves: LedgerLeaf[], fallback: BookLedger): void {
+  const cover = new Set<string>(
+    leaves
+      .filter((item) => item.scheme === 'letter-cover')
+      .flatMap((item) => item.pages.map((page) => page.slot.toUpperCase())),
+  )
   for (const leaf of leaves) {
     if (leaf.scheme !== 'none' || leaf.pages.length) continue
     const seeded = fallback.leaves.find((item) => item.id === leaf.id)
     const start = seeded?.start
     if (!start) continue
-    const family = slotFamily(start)
-    const sameRun = (slot: string) => slotFamily(slot) === family && slotCompare(slot, start) >= 0
-    const startsHere = (other: LedgerLeaf) => other.pages[0] && slotFamily(other.pages[0].slot) === family && slotCompare(other.pages[0].slot, start) === 0
+    const family = slotFamily(start, cover)
+    const sameRun = (slot: string) => slotFamily(slot, cover) === family && slotCompare(slot, start, cover) >= 0
+    const startsHere = (other: LedgerLeaf) =>
+      other.pages[0] &&
+      slotFamily(other.pages[0].slot, cover) === family &&
+      slotCompare(other.pages[0].slot, start, cover) === 0
     if (leaves.some(startsHere)) continue
     const moved: LedgerPage[] = []
     for (const other of leaves) {
       const first = other.pages[0]
-      if (other === leaf || !first || slotFamily(first.slot) !== family || slotCompare(first.slot, start) >= 0) continue
+      if (other === leaf || !first || slotFamily(first.slot, cover) !== family || slotCompare(first.slot, start, cover) >= 0) continue
       moved.push(...other.pages.filter((page) => sameRun(page.slot)))
       other.pages = other.pages.filter((page) => !sameRun(page.slot)).map((page, i) => ({ ...page, seq: i + 1 }))
     }
     if (!moved.some((page) => page.slot === start)) {
       moved.unshift(makePage(start, 1, leaf.rev_content, leaf.rev_content, false, false, null))
     }
-    moved.sort((a, b) => slotCompare(a.slot, b.slot))
+    moved.sort((a, b) => slotCompare(a.slot, b.slot, cover))
     leaf.pages = moved.map((page, i) => ({ ...page, seq: i + 1 }))
     leaf.scheme = seeded.scheme
     leaf.letter = seeded.letter

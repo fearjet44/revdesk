@@ -20,7 +20,7 @@ import {
   type LepSourceRow,
 } from '../server/ledger.ts'
 import { scaffoldCatalog } from '../server/ingest.ts'
-import { inferStart, type ManagedLeafInput } from '../server/managed.ts'
+import { inferStart, slotCompare, slotFamily, type ManagedLeafInput } from '../server/managed.ts'
 import { renderIssuedPdf } from '../server/print.ts'
 import { Repo } from '../server/repo.ts'
 import { toolPath } from '../server/tools.ts'
@@ -384,12 +384,50 @@ lep_slots:
   const listed = lepPaper.split('\n').filter((line) => /^\| \d+-\d+/.test(line)).map((line) => line.split('|')[1].trim())
   check('render: hydrated LEP lists each slot once', new Set(listed).size === listed.length && listed.includes('2-1') && listed.includes('1-1'), listed.join(' '))
   check('render: hydrated LEP prints Original', lepPaper.includes('| 2-1 | Original |'))
+  // #40: Repo.issuedSection and `revdesk ledger show` print Original for rev 0 pages.
+  const sec2 = repo.issuedSection('mini', 'mini-2')
+  check('issuedSection prints Original for rev 0 page', sec2.pages[0]?.rev === 'Original', sec2.pages[0]?.rev)
+  const cliLedger = execFileSync(
+    process.execPath,
+    ['--experimental-strip-types', path.resolve('cli', 'revdesk.ts'), 'ledger', 'show', 'mini'],
+    { env: { ...process.env, REVDESK_DATA: renderDir }, encoding: 'utf8' },
+  )
+  check('revdesk ledger show prints Original, not R0', cliLedger.includes('2-1  Original') && !cliLedger.includes('R0'), cliLedger)
 } catch (error) {
   failed += 1
   console.error(`FAIL unpaginated render — ${error instanceof Error ? error.message : error}`)
 } finally {
   rmSync(renderDir, { recursive: true, force: true })
 }
+
+// #40: Cover slot overflow past B and Roman-letter collisions (C, D, L, M, I, V, X).
+check('slotFamily C/D/L/M are cover', ['C', 'D', 'L', 'M'].every((s) => slotFamily(s) === 'cover'))
+check('slotFamily I/V/X/XIV stay roman', ['I', 'V', 'X', 'XIV'].every((s) => slotFamily(s) === 'roman'))
+check('slotFamily I/V/X in coverSlots are cover', ['I', 'V', 'X'].every((s) => slotFamily(s, new Set(['I', 'V', 'X'])) === 'cover'))
+check('slotCompare orders cover A < B < C < D < L < M', slotCompare('A', 'B') < 0 && slotCompare('B', 'C') < 0 && slotCompare('C', 'D') < 0 && slotCompare('D', 'L') < 0 && slotCompare('L', 'M') < 0)
+check('schemeForLeaf C/D/L/M are letter-cover', ['C', 'D', 'L', 'M'].every((s) => schemeForLeaf(leafIn('cov', s), []) === 'letter-cover'))
+check('schemeForLeaf I in cover region is letter-cover', schemeForLeaf(leafIn('cov', 'I'), [{ name: 'cover', scheme: 'letter-cover', slots: ['A', 'B', 'I'] }]) === 'letter-cover')
+check('schemeForLeaf I without cover region stays roman-front', schemeForLeaf(leafIn('front', 'I'), []) === 'roman-front')
+check(
+  'nextSlot letter-cover overflows cleanly across C, D, I, L, M, V, X',
+  nextSlot('A', 'seq', 'letter-cover', null) === 'B' &&
+    nextSlot('B', 'seq', 'letter-cover', null) === 'C' &&
+    nextSlot('C', 'seq', 'letter-cover', null) === 'D' &&
+    nextSlot('H', 'seq', 'letter-cover', null) === 'I' &&
+    nextSlot('I', 'seq', 'letter-cover', null) === 'J' &&
+    nextSlot('K', 'seq', 'letter-cover', null) === 'L' &&
+    nextSlot('L', 'seq', 'letter-cover', null) === 'M' &&
+    nextSlot('U', 'seq', 'letter-cover', null) === 'V' &&
+    nextSlot('W', 'seq', 'letter-cover', null) === 'X' &&
+    nextSlot('X', 'seq', 'letter-cover', null) === 'Y',
+)
+const longCoverRows: LepSourceRow[] = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'].map((slot) => row(slot, 0, 'TITLE'))
+const longCoverAssigned = assignLepRows(longCoverRows, [leafIn('cover', 'A')])
+check(
+  'assignLepRows keeps cover run A..I on cover leaf',
+  (longCoverAssigned.pages.get('cover') ?? []).map((p) => p.slot).join(' ') === 'A B C D E F G H I',
+  (longCoverAssigned.pages.get('cover') ?? []).map((p) => p.slot).join(' '),
+)
 
 if (failed) {
   console.error(`${failed} failed`)

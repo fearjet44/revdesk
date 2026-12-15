@@ -42,9 +42,13 @@ export function IssueView() {
         <strong>LAUNCHED</strong>
         R{issue.revision} · effective {formatDate(issue.effective)}
         <br />
-        {issue.instrument.type} · {issue.instrument.authority}
+        {issue.instrument.type === 'not-on-file'
+          ? `Approving letter not on file · ${issue.instrument.authority}`
+          : `${issue.instrument.type} · ${issue.instrument.authority}`}
         <br />
-        <span className="meta">{issue.instrument.file}</span>
+        <span className="meta">
+          {issue.instrument.file ?? issue.instrument.reference ?? 'Not on file'}
+        </span>
       </div>
 
       <section className="panel">

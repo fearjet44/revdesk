@@ -9,8 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { parse as parseYaml } from 'yaml'
 import { parseBody, splitFrontmatter, type JSONContent } from '../src/schema/markdown.ts'
 import { applyIngest, classifySource } from '../server/ingest.ts'
-import { lepDate, lepRevision, roundTrips, walkDocx, type DocxLeaf, type DocxNode } from '../server/ingest/docx.ts'
-import { formatReportSummary, type ImportReport } from '../server/ingest/report.ts'
+import { lepDate, lepRevision, rawTextOf, roundTrips, walkDocx, type DocxLeaf, type DocxNode } from '../server/ingest/docx.ts'
+import { bag, formatReportSummary, overlap, tokens, type ImportReport } from '../server/ingest/report.ts'
 import { Repo, RepoError } from '../server/repo.ts'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -300,6 +300,10 @@ try {
     shown.split('\n').filter((line) => /instrument|sha256/.test(line) && !line.startsWith('artifact')).every((line) => line.includes('not on file') && !line.includes('null')),
     shown,
   )
+  const ledgerOut = cli('ledger', 'show', 'gom')
+  check('revdesk ledger show prints Original for baseline original pages', ledgerOut.includes('B  Original') && !ledgerOut.includes('R0'), ledgerOut)
+  const coverSec = new Repo(lib).issuedSection(result.id, 'gom-cover')
+  check('issuedSection on baseline cover prints Original for B', coverSec.pages.find((p) => p.slot === 'B')?.rev === 'Original')
 
   const before = listing(lib)
   await expectRefusal('second import without replace', () => applyIngest({ file: FIXTURE }, lib), 4, 'already in this library')
@@ -499,6 +503,43 @@ const blockTypes = (doc: JSONContent) => (doc.content ?? []).map((n) => (n.type 
   const { leaf } = await walkOne(P('1. Looks like a step but is one paragraph'), P('Stars * and *more* stay text'), P('a | b'))
   check('model: text that looks like Markdown still round-trips', roundTrips(leaf.doc))
   check('model: no words lost to Markdown syntax', nodes(leaf.doc, 'paragraph').length === 3)
+}
+{
+  // #40: Word soft line breaks (`break`) must separate words in rawTextOf so completeness counts do not glue them.
+  const softBreakDoc: DocxNode = {
+    type: 'document',
+    children: [
+      {
+        type: 'paragraph',
+        children: [
+          {
+            type: 'run',
+            children: [
+              { type: 'text', value: 'First line ends here' },
+              { type: 'break', breakType: 'line' },
+              { type: 'text', value: 'Second line begins here' },
+              { type: 'break', breakType: 'line' },
+              { type: 'text', value: 'Third line completes' },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+  const raw = rawTextOf(softBreakDoc)
+  const rawTokens = tokens(raw)
+  check(
+    'model: rawTextOf separates words across Word soft breaks',
+    rawTokens.includes('here') && rawTokens.includes('second') && !rawTokens.includes('heresecond'),
+    rawTokens.join(' '),
+  )
+  const { leaf } = await walkOne(...(softBreakDoc.children ?? []))
+  const leafTokens = tokens(leaf.source.join(' '))
+  check(
+    'model: soft-break raw words match walked source words 100%',
+    overlap(bag(rawTokens), bag(leafTokens)) === rawTokens.length,
+    `${overlap(bag(rawTokens), bag(leafTokens))}/${rawTokens.length}`,
+  )
 }
 
 if (failed) {
