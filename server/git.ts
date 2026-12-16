@@ -41,15 +41,41 @@ export type GitStatusInfo = {
   dirty: string[]
   disallowed: string[]
   config_path: string | null
+  remote: string | null
+  push_on_launch: boolean
+  ahead: number
+  behind: number
 }
 
 export type GitSnapshotResult = {
   source_commit: string | null
   git_skipped: boolean
+  pushed: boolean
+  push_error: string | null
 }
 
-export type LibrarySnapshotResult = GitSnapshotResult & {
+export type LibrarySnapshotResult = {
+  source_commit: string | null
+  git_skipped: boolean
   pushed: boolean
+}
+
+export type TagMismatch = {
+  tag: string
+  local_commit: string
+  remote_commit: string
+}
+
+export type SyncResult = {
+  ok: boolean
+  skipped: boolean
+  reason: string | null
+  remote: string | null
+  pulled_commits: number
+  pushed_commits: number
+  fetched_tags: string[]
+  pushed_tags: string[]
+  tag_mismatches: TagMismatch[]
 }
 
 export type ReviewFile = {
@@ -206,10 +232,16 @@ export function gitStatus(dataRoot: string): GitStatusInfo {
       dirty: [],
       disallowed: [],
       config_path: existsSync(configFile) ? configFile : null,
+      remote: null,
+      push_on_launch: cfg.push_on_launch,
+      ahead: 0,
+      behind: 0,
     }
   }
   const dirty = porcelainPaths(root, cfg)
   const disallowed = dirty.filter((gitRel) => !isAllowedGitPath(gitRel, root, dataRoot))
+  const remote = originUrl(root, cfg)
+  const { ahead, behind } = remote ? localAheadBehind(root, cfg) : { ahead: 0, behind: 0 }
   return {
     enabled: cfg.enabled,
     root,
@@ -217,12 +249,17 @@ export function gitStatus(dataRoot: string): GitStatusInfo {
     dirty: dirty.map((gitRel) => displayPath(gitRel, root, dataRoot)),
     disallowed: disallowed.map((gitRel) => displayPath(gitRel, root, dataRoot)),
     config_path: existsSync(configFile) ? configFile : null,
+    remote,
+    push_on_launch: cfg.push_on_launch,
+    ahead,
+    behind,
   }
 }
 
 /**
  * Refuse launch if dirty paths sit outside manuals/ control/ artifacts/ .revdesk/,
- * or if the intended tag already exists. No-op when git is disabled or missing.
+ * or if the intended tag already exists (locally, or on origin when push_on_launch is set).
+ * No-op when git is disabled or missing.
  */
 export function preflightLaunch(dataRoot: string, tag: string | null): void {
   const cfg = loadGitConfig(dataRoot)
@@ -245,6 +282,16 @@ export function preflightLaunch(dataRoot: string, tag: string | null): void {
       2,
       `Git tag ${tag} already exists; will not move or replace it.`,
     )
+  }
+
+  if (tag && cfg.push_on_launch && originUrl(root, cfg)) {
+    const remoteTags = listRemoteIssuedTags(root, cfg)
+    if (remoteTags?.has(tag)) {
+      throw new GitAdapterError(
+        2,
+        `Git tag ${tag} already exists on origin; will not move or replace it.`,
+      )
+    }
   }
 }
 
@@ -291,7 +338,7 @@ export function snapshotLaunch(
   const cfg = loadGitConfig(dataRoot)
   if (!cfg.enabled) {
     opts.persistSourceCommit(null, true)
-    return { source_commit: null, git_skipped: true }
+    return { source_commit: null, git_skipped: true, pushed: false, push_error: null }
   }
   const root = resolveManualsGitRoot(dataRoot)
   if (!root) {
@@ -302,7 +349,7 @@ export function snapshotLaunch(
       )
     }
     opts.persistSourceCommit(null, true)
-    return { source_commit: null, git_skipped: true }
+    return { source_commit: null, git_skipped: true, pushed: false, push_error: null }
   }
 
   // Re-check immediately before commit so a race cannot -f the tag.
@@ -339,7 +386,6 @@ export function snapshotLaunch(
   }
 
   maybeUpdateRef(root, cfg, sha)
-  maybePush(root, cfg, opts.tag)
 
   opts.persistSourceCommit(sha, false)
 
@@ -351,7 +397,10 @@ export function snapshotLaunch(
     commit(root, cfg, `${opts.message} (source_commit)`)
   }
 
-  return { source_commit: sha, git_skipped: false }
+  // Push after source_commit is committed so origin receives HEAD (including source_commit YAML) + the issued/ tag.
+  const { pushed, push_error } = maybePushLaunch(root, cfg, opts.tag)
+
+  return { source_commit: sha, git_skipped: false, pushed, push_error }
 }
 
 /**
@@ -455,16 +504,229 @@ function maybeUpdateRef(root: string, cfg: GitConfig, sha: string): void {
   runGit(root, cfg, ['update-ref', `refs/heads/${name}`, sha])
 }
 
-function maybePush(root: string, cfg: GitConfig, tag: string | null): void {
-  if (!cfg.push_on_launch) return
-  const args = ['push', 'origin']
-  if (tag) args.push(`refs/tags/${tag}`)
-  else args.push('HEAD')
-  // Never --force.
-  const result = spawnGit(root, cfg, args)
-  if (result.status !== 0) {
-    console.error(`warning: git push failed: ${(result.stderr || result.stdout).trim()}`)
+function maybePushLaunch(
+  root: string,
+  cfg: GitConfig,
+  tag: string | null,
+): { pushed: boolean; push_error: string | null } {
+  if (!cfg.push_on_launch) return { pushed: false, push_error: null }
+  if (!originUrl(root, cfg)) return { pushed: false, push_error: null }
+  const refs = ['HEAD']
+  if (tag) refs.push(`refs/tags/${tag}`)
+  const updateRef = cfg.update_ref_on_full_issue.trim()
+  if (updateRef && updateRef !== 'main' && updateRef !== 'master' && refExists(root, cfg, `refs/heads/${updateRef}`)) {
+    refs.push(`refs/heads/${updateRef}`)
   }
+  // Never --force.
+  const result = spawnGit(root, cfg, ['push', 'origin', ...refs])
+  if (result.status !== 0) {
+    const msg = gitFail('push', result)
+    console.error(`warning: git push failed: ${msg}`)
+    return { pushed: false, push_error: msg }
+  }
+  return { pushed: true, push_error: null }
+}
+
+/**
+ * Sync a bound manuals library with its `origin` remote:
+ * - Fetch remote branches (--no-tags) and any missing `issued/*` tags (never --force).
+ * - Fast-forward current branch if cleanly behind; refuse if diverged or dirty.
+ * - Push local HEAD if ahead, and push any local `issued/*` tags missing on origin (never --force).
+ * - Report any `issued/*` tag whose remote commit differs from the local tag without moving either.
+ */
+export function syncLibrary(dataRoot: string): SyncResult {
+  const empty = (skipped: boolean, reason: string | null, remote: string | null = null): SyncResult => ({
+    ok: true,
+    skipped,
+    reason,
+    remote,
+    pulled_commits: 0,
+    pushed_commits: 0,
+    fetched_tags: [],
+    pushed_tags: [],
+    tag_mismatches: [],
+  })
+
+  const cfg = loadGitConfig(dataRoot)
+  if (!cfg.enabled) return empty(true, 'Git is disabled.')
+  const root = resolveManualsGitRoot(dataRoot)
+  if (!root) {
+    warnIfSkippedApplicationRepo(dataRoot)
+    return empty(true, 'No manuals library checkout.')
+  }
+  const remote = originUrl(root, cfg)
+  if (!remote) return empty(true, 'No shared library origin is configured.')
+
+  const dirty = porcelainPaths(root, cfg)
+  const disallowed = dirty.filter((gitRel) => !isAllowedGitPath(gitRel, root, dataRoot))
+  if (disallowed.length) {
+    const listed = disallowed.map((p) => `  ${displayPath(p, root, dataRoot)}`).join('\n')
+    throw new GitAdapterError(
+      2,
+      `Uncommitted files outside manuals/, control/, artifacts/, .revdesk/:\n${listed}`,
+    )
+  }
+
+  // Fetch remote branches without touching local tags.
+  const fetched = spawnGit(root, cfg, ['fetch', 'origin', '--no-tags'])
+  if (fetched.status !== 0) {
+    throw new GitAdapterError(5, gitFail('fetch', fetched))
+  }
+
+  const remoteTags = listRemoteIssuedTags(root, cfg)
+  if (!remoteTags) {
+    throw new GitAdapterError(5, 'Could not list issued tags on origin.')
+  }
+  const localTags = listLocalIssuedTags(root, cfg)
+
+  const fetched_tags: string[] = []
+  const pushed_tags: string[] = []
+  const tag_mismatches: TagMismatch[] = []
+
+  // Fetch missing remote issued/* tags (never --force, never overwrite existing local tags).
+  for (const [tag, remoteCommit] of remoteTags) {
+    const localCommit = localTags.get(tag)
+    if (!localCommit) {
+      const res = spawnGit(root, cfg, ['fetch', 'origin', '--no-tags', `refs/tags/${tag}:refs/tags/${tag}`])
+      if (res.status !== 0) throw new GitAdapterError(5, gitFail('fetch', res))
+      fetched_tags.push(tag)
+      localTags.set(tag, remoteCommit)
+    } else if (localCommit !== remoteCommit) {
+      tag_mismatches.push({ tag, local_commit: localCommit, remote_commit: remoteCommit })
+    }
+  }
+
+  // Fast-forward or push current branch (never --force, never auto-merge).
+  let pulled_commits = 0
+  let pushed_commits = 0
+  const branch = currentBranch(root, cfg)
+  if (branch) {
+    const remoteRef = `refs/remotes/origin/${branch}`
+    if (refExists(root, cfg, remoteRef)) {
+      const { ahead, behind } = aheadBehindRefs(root, cfg, 'HEAD', remoteRef)
+      if (behind > 0 && ahead > 0) {
+        throw new GitAdapterError(
+          2,
+          `Local library and shared origin have diverged (${ahead} local, ${behind} remote). Resolve manually before syncing.`,
+        )
+      }
+      if (behind > 0) {
+        if (dirty.length > 0) {
+          throw new GitAdapterError(
+            2,
+            'Unfinished library changes must be saved or cleared before downloading updates from the shared library.',
+          )
+        }
+        const merged = spawnGit(root, cfg, ['merge', '--ff-only', remoteRef])
+        if (merged.status !== 0) throw new GitAdapterError(2, gitFail('merge', merged))
+        pulled_commits = behind
+      } else if (ahead > 0) {
+        const pushed = spawnGit(root, cfg, ['push', 'origin', 'HEAD'])
+        if (pushed.status !== 0) throw new GitAdapterError(5, gitFail('push', pushed))
+        pushed_commits = ahead
+      }
+    } else if (revParse(root, cfg, 'HEAD')) {
+      const pushed = spawnGit(root, cfg, ['push', 'origin', 'HEAD'])
+      if (pushed.status !== 0) throw new GitAdapterError(5, gitFail('push', pushed))
+      pushed_commits = 1
+    }
+  }
+
+  // Push local issued/* tags that do not yet exist on origin (never --force).
+  for (const tag of localTags.keys()) {
+    if (remoteTags.has(tag)) continue
+    const pushed = spawnGit(root, cfg, ['push', 'origin', `refs/tags/${tag}`])
+    if (pushed.status !== 0) throw new GitAdapterError(5, gitFail('push', pushed))
+    pushed_tags.push(tag)
+  }
+
+  return {
+    ok: tag_mismatches.length === 0,
+    skipped: false,
+    reason: tag_mismatches.length
+      ? 'One or more issued records do not match the shared library; nothing was moved or overwritten.'
+      : null,
+    remote,
+    pulled_commits,
+    pushed_commits,
+    fetched_tags: fetched_tags.sort(),
+    pushed_tags: pushed_tags.sort(),
+    tag_mismatches,
+  }
+}
+
+function originUrl(root: string, cfg: GitConfig): string | null {
+  const res = spawnGit(root, cfg, ['remote', 'get-url', 'origin'])
+  if (res.status !== 0) return null
+  const url = res.stdout.trim()
+  return url || null
+}
+
+function currentBranch(root: string, cfg: GitConfig): string | null {
+  const res = spawnGit(root, cfg, ['symbolic-ref', '--short', 'HEAD'])
+  if (res.status !== 0) return null
+  const name = res.stdout.trim()
+  return name || null
+}
+
+function aheadBehindRefs(
+  root: string,
+  cfg: GitConfig,
+  left: string,
+  right: string,
+): { ahead: number; behind: number } {
+  const res = spawnGit(root, cfg, ['rev-list', '--left-right', '--count', `${left}...${right}`])
+  if (res.status !== 0) return { ahead: 0, behind: 0 }
+  const parts = res.stdout.trim().split(/\s+/)
+  return { ahead: Number(parts[0]) || 0, behind: Number(parts[1]) || 0 }
+}
+
+function localAheadBehind(root: string, cfg: GitConfig): { ahead: number; behind: number } {
+  const branch = currentBranch(root, cfg)
+  if (!branch) return { ahead: 0, behind: 0 }
+  const remoteRef = `refs/remotes/origin/${branch}`
+  if (!refExists(root, cfg, remoteRef)) return { ahead: 0, behind: 0 }
+  return aheadBehindRefs(root, cfg, 'HEAD', remoteRef)
+}
+
+function listLocalIssuedTags(root: string, cfg: GitConfig): Map<string, string> {
+  const map = new Map<string, string>()
+  const res = spawnGit(root, cfg, [
+    'for-each-ref',
+    '--format=%(refname:short)%09%(*objectname)%09%(objectname)',
+    'refs/tags/issued/',
+  ])
+  if (res.status !== 0) return map
+  for (const line of res.stdout.split('\n')) {
+    if (!line.trim()) continue
+    const [tag, peeled, raw] = line.split('\t')
+    const sha = (peeled || raw || '').trim()
+    if (tag && sha) map.set(tag, sha)
+  }
+  return map
+}
+
+function listRemoteIssuedTags(root: string, cfg: GitConfig): Map<string, string> | null {
+  const res = spawnGit(root, cfg, ['ls-remote', '--tags', 'origin', 'refs/tags/issued/*'])
+  if (res.status !== 0) return null
+  const raw = new Map<string, string>()
+  const peeled = new Map<string, string>()
+  for (const line of res.stdout.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const [sha, ref] = trimmed.split(/\s+/)
+    if (!sha || !ref || !ref.startsWith('refs/tags/')) continue
+    if (ref.endsWith('^{}')) {
+      peeled.set(ref.slice('refs/tags/'.length, -3), sha)
+    } else {
+      raw.set(ref.slice('refs/tags/'.length), sha)
+    }
+  }
+  const out = new Map<string, string>()
+  for (const [tag, sha] of raw) {
+    out.set(tag, peeled.get(tag) ?? sha)
+  }
+  return out
 }
 
 function commit(root: string, cfg: GitConfig, message: string): void {

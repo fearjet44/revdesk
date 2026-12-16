@@ -1,13 +1,28 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api.ts'
-import type { LibraryInfo } from '../types.ts'
+import type { LibraryInfo, LibrarySyncResult } from '../types.ts'
+
+function describeSync(res: LibrarySyncResult): string {
+  if (res.skipped) return res.reason || 'Nothing to sync in solo mode.'
+  if (!res.ok && res.tag_mismatches.length) {
+    return 'One or more issued records do not match the shared library; nothing was overwritten.'
+  }
+  const updates = res.pulled_commits + res.fetched_tags.length
+  const shared = res.pushed_commits + res.pushed_tags.length
+  if (!updates && !shared) return 'Library is up to date.'
+  const parts: string[] = []
+  if (updates) parts.push(`downloaded ${updates} update${updates === 1 ? '' : 's'}`)
+  if (shared) parts.push(`shared ${shared} update${shared === 1 ? '' : 's'}`)
+  return `Library synced: ${parts.join(', ')}.`
+}
 
 export function ConfigView({ onChanged }: { onChanged: () => Promise<void> }) {
   const [info, setInfo] = useState<LibraryInfo | null>(null)
   const [remote, setRemote] = useState('')
   const [busy, setBusy] = useState(false)
+  const [syncing, setSyncing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [saved, setSaved] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -29,12 +44,12 @@ export function ConfigView({ onChanged }: { onChanged: () => Promise<void> }) {
   async function save() {
     setBusy(true)
     setError(null)
-    setSaved(false)
+    setNotice(null)
     try {
       const next = await api.saveConfig(remote.trim())
       setInfo(next)
       setRemote(next.remote)
-      setSaved(true)
+      setNotice('Config saved.')
       await onChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save desk config.')
@@ -43,16 +58,35 @@ export function ConfigView({ onChanged }: { onChanged: () => Promise<void> }) {
     }
   }
 
+  async function syncNow() {
+    setSyncing(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const result = await api.sync()
+      if (!result.ok) {
+        setError(describeSync(result))
+      } else {
+        setNotice(describeSync(result))
+      }
+      await onChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not sync the shared library.')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   async function disconnect() {
     setRemote('')
     setBusy(true)
     setError(null)
-    setSaved(false)
+    setNotice(null)
     try {
       const next = await api.saveConfig('')
       setInfo(next)
       setRemote('')
-      setSaved(true)
+      setNotice('Config saved.')
       await onChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not disconnect the library.')
@@ -75,7 +109,7 @@ export function ConfigView({ onChanged }: { onChanged: () => Promise<void> }) {
       </div>
 
       {error ? <div className="banner error">{error}</div> : null}
-      {saved ? <div className="banner ok">Config saved.</div> : null}
+      {notice ? <div className="banner ok">{notice}</div> : null}
 
       <section className="panel">
         <div className="panel-hd">LIBRARY</div>
@@ -86,10 +120,10 @@ export function ConfigView({ onChanged }: { onChanged: () => Promise<void> }) {
               type="text"
               value={remote}
               placeholder="https://example.com/your-company/manuals"
-              disabled={busy}
+              disabled={busy || syncing}
               onChange={(event) => {
                 setRemote(event.target.value)
-                setSaved(false)
+                setNotice(null)
               }}
             />
           </label>
@@ -99,13 +133,18 @@ export function ConfigView({ onChanged }: { onChanged: () => Promise<void> }) {
               : 'Empty is solo: the sample books on this desk.'}
           </p>
           <div className="config-actions">
-            <button className="btn primary" type="button" disabled={busy} onClick={() => void save()}>
+            <button className="btn primary" type="button" disabled={busy || syncing} onClick={() => void save()}>
               {busy ? 'Saving…' : 'Save'}
             </button>
             {info?.bound ? (
-              <button className="btn ghost" type="button" disabled={busy} onClick={() => void disconnect()}>
-                Disconnect
-              </button>
+              <>
+                <button className="btn" type="button" disabled={busy || syncing} onClick={() => void syncNow()}>
+                  {syncing ? 'Syncing…' : 'Sync now'}
+                </button>
+                <button className="btn ghost" type="button" disabled={busy || syncing} onClick={() => void disconnect()}>
+                  Disconnect
+                </button>
+              </>
             ) : null}
           </div>
         </div>

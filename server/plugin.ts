@@ -84,6 +84,11 @@ async function handle(repo: Repo, appRoot: string, req: IncomingMessage, res: Se
     return
   }
 
+  if (method === 'POST' && parts[0] === 'sync' && parts.length === 1) {
+    sendJson(res, 200, repo.syncLibrary())
+    return
+  }
+
   if (method === 'POST' && parts[0] === 'ingest' && parts[1] === 'classify') {
     const body = await readJson<{ file?: string; filename?: string; content?: string }>(req)
     const source = uploadedBook(body)

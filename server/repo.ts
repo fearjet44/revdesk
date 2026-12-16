@@ -46,12 +46,13 @@ import {
   snapshotLaunch,
   snapshotReview,
   startChangeBranch,
+  syncLibrary,
   tagOk,
   toGitPath,
   trTagName,
   writeReviewNotes,
 } from './git.ts'
-import type { GitStatusInfo } from './git.ts'
+import type { GitStatusInfo, SyncResult } from './git.ts'
 import type {
   ChangeAction,
   ChangePreview,
@@ -1643,6 +1644,14 @@ export class Repo {
 
   gitStatus(): GitStatusInfo {
     return gitStatus(this.root)
+  }
+
+  syncLibrary(): SyncResult {
+    try {
+      return syncLibrary(this.root)
+    } catch (error) {
+      throwGit(error)
+    }
   }
 
   private lastIssuedGitRef(manual: ManualRecord): string | null {

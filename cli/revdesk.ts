@@ -156,8 +156,14 @@ async function main(argv: string[]): Promise<number> {
     if (cmd === 'git') {
       throw new RepoError(
         2,
-        'The only git command is `revdesk git status`. Tags are cut by `issue` / `tr issue` only.',
+        'The only git command is `revdesk git status`. Tags are cut by `issue` / `tr issue` only; use `revdesk sync` to sync with a bound origin.',
       )
+    }
+
+    if (cmd === 'sync') {
+      const result = repo.syncLibrary()
+      emit(json, result, formatSync)
+      return result.ok ? 0 : 2
     }
 
     if (cmd === 'manual' && sub === 'list') {
@@ -663,17 +669,38 @@ function formatTr(tr: TrRecord): string {
 
 function formatGitStatus(data: ReturnType<Repo['gitStatus']>): string {
   const lines = [
-    `enabled:    ${data.enabled}`,
-    `root:       ${data.root ?? '(none)'}`,
-    `data:       ${data.data_root}`,
-    `config:     ${data.config_path ?? '(none)'}`,
+    `enabled:        ${data.enabled}`,
+    `root:           ${data.root ?? '(none)'}`,
+    `data:           ${data.data_root}`,
+    `config:         ${data.config_path ?? '(none)'}`,
+    `remote:         ${data.remote ?? '(none)'}`,
+    `push_on_launch: ${data.push_on_launch}`,
   ]
+  if (data.remote) {
+    lines.push(`ahead/behind:   ${data.ahead} / ${data.behind}`)
+  }
   lines.push('', 'DIRTY')
   if (!data.dirty.length) lines.push('  (clean)')
   for (const p of data.dirty) lines.push(`  ${p}`)
   if (data.disallowed.length) {
     lines.push('', 'DISALLOWED')
     for (const p of data.disallowed) lines.push(`  ${p}`)
+  }
+  return lines.join('\n')
+}
+
+function formatSync(data: ReturnType<Repo['syncLibrary']>): string {
+  if (data.skipped) return `sync skipped: ${data.reason ?? 'no origin'}`
+  const lines = [
+    `remote:  ${data.remote ?? '(none)'}`,
+    `pulled:  ${data.pulled_commits} commit(s)  fetched tags: ${data.fetched_tags.length ? data.fetched_tags.join(', ') : '(none)'}`,
+    `pushed:  ${data.pushed_commits} commit(s)  pushed tags:  ${data.pushed_tags.length ? data.pushed_tags.join(', ') : '(none)'}`,
+  ]
+  if (data.tag_mismatches.length) {
+    lines.push('', 'TAG MISMATCHES (not moved)')
+    for (const m of data.tag_mismatches) {
+      lines.push(`  ${m.tag}  local ${m.local_commit.slice(0, 7)}  remote ${m.remote_commit.slice(0, 7)}`)
+    }
   }
   return lines.join('\n')
 }
@@ -859,6 +886,7 @@ Usage:
   revdesk tr show <GOM-Rn-TRk>
 
   revdesk git status
+  revdesk sync [--json]
 
   revdesk doctor [--json]
   revdesk config [show]

@@ -9,6 +9,7 @@ import type {
   IssueRecord,
   LaunchedStatus,
   LibraryInfo,
+  LibrarySyncResult,
   CrewFinding,
   CrewSectionFile,
   IssuedSectionFile,
@@ -163,6 +164,7 @@ export const api = {
   config: () => request<LibraryInfo>('/api/config'),
   saveConfig: (remote: string) =>
     request<LibraryInfo>('/api/config', { method: 'PUT', body: JSON.stringify({ remote }) }),
+  sync: () => request<LibrarySyncResult>('/api/sync', { method: 'POST', body: '{}' }),
   uploadFigure: async (manualId: string, file: File) =>
     request<{ src: string; bytes: number; existed: boolean }>(
       `/api/manuals/${encodeURIComponent(manualId)}/figures`,

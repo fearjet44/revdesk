@@ -382,3 +382,15 @@ export type DoctorTool = {
 }
 
 export type DoctorReport = { ok: boolean; platform: string; tools: DoctorTool[] }
+
+export type LibrarySyncResult = {
+  ok: boolean
+  skipped: boolean
+  reason: string | null
+  remote: string | null
+  pulled_commits: number
+  pushed_commits: number
+  fetched_tags: string[]
+  pushed_tags: string[]
+  tag_mismatches: Array<{ tag: string; local_commit: string; remote_commit: string }>
+}
