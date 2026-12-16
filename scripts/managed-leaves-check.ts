@@ -16,6 +16,9 @@ function check(label: string, ok: boolean, detail?: string) {
 }
 
 check('infer ror', inferManagedKind('Record of Revision') === 'ror')
+check('infer ropr', inferManagedKind('Record of Permanent Revisions') === 'ror')
+check('infer ropr with abbrev', inferManagedKind('Record of Permanent Revisions (ROPR)') === 'ror')
+check('temporary revisions not ror', inferManagedKind('Record of Temporary Revisions') === null)
 check('infer lep', inferManagedKind('List of Effective Pages') === 'lep')
 check('infer les', inferManagedKind('List of Effective Sections') === 'les')
 check('infer toc', inferManagedKind('Table of Contents') === 'toc')

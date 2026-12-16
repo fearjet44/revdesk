@@ -9,7 +9,9 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
+import { figureResolver } from './figures.ts'
 import {
+  applyLaunchToLedger,
   formatPageRev,
   formatRevNumber,
   leafSlots,
@@ -19,6 +21,7 @@ import {
   seedLedger,
   type BookLedger,
 } from './ledger.ts'
+import { renderIssuedPdf } from './print.ts'
 import {
   hydrateManagedSection,
   inferManagedKind,
@@ -979,7 +982,7 @@ export class Repo {
   /**
    * Full launch. Requires attached instrument. Assigns next_revision.
    */
-  issueFull(changeId: string, effective: string): IssueRecord {
+  async issueFull(changeId: string, effective: string): Promise<IssueRecord> {
     const change = this.readChange(changeId)
     if (change.status === 'launched') {
       throw new RepoError(2, `${changeId} is already launched.`)
@@ -1031,7 +1034,13 @@ export class Repo {
       throwGit(error)
     }
 
-    const issuedSections = this.applyTouchedSections(change, revLabel)
+    this.applyTouchedSections(change, revLabel)
+    const allSections = this.listSections(manual.id)
+    const issuedSections: IssueSection[] = allSections.map((section) => ({
+      id: section.id,
+      title: section.title,
+      rev_last_changed: section.rev_last_changed,
+    }))
 
     const parentId = manual.current_issued
     const toIncorporate = parentId
@@ -1046,15 +1055,30 @@ export class Repo {
       this.writeTr(tr)
     }
 
-    const artifactRel = `artifacts/${issueId}.pdf`
-    mkdirSync(this.abs('artifacts'), { recursive: true })
-    if (!existsSync(this.abs(artifactRel))) {
-      writeFileSync(
-        this.abs(artifactRel),
-        `Placeholder artifact for ${issueId} — PDF pipeline is Slice 3+.\n`,
-      )
+    const updatedManual: ManualRecord = {
+      ...manual,
+      current_issued: issueId,
+      next_revision: revNum + 1,
+      effective: effectiveDate,
+    }
+    this.writeManual(updatedManual)
+
+    const surface = updatedManual.pagination?.control_surface ?? 'rev-only'
+    const hasLedgerFile = existsSync(this.abs('manuals', manual.id, 'ledger.yaml'))
+    if (hasLedgerFile || surface === 'lep' || surface === 'les') {
+      const touchedIds = new Set(change.touched.filter((item) => item.action !== 'delete').map((item) => item.id))
+      const deletedIds = new Set(change.touched.filter((item) => item.action === 'delete').map((item) => item.id))
+      const bumped = applyLaunchToLedger(this.readLedger(manual.id), {
+        revNum,
+        touchedIds,
+        deletedIds,
+        manual: updatedManual,
+        sections: allSections,
+      })
+      this.writeLedger(manual.id, bumped)
     }
 
+    const artifactRel = `artifacts/${issueId}.pdf`
     const issue: IssueRecord = {
       id: issueId,
       kind: 'full',
@@ -1078,14 +1102,24 @@ export class Repo {
       summary: change.title,
       sections: issuedSections,
     }
+    // Persist issue before PDF render so managed ROR/LEP/TOC hydrate with the new revision.
     this.writeIssue(issue)
 
-    this.writeManual({
-      ...manual,
-      current_issued: issueId,
-      next_revision: revNum + 1,
-      effective: effectiveDate,
-    })
+    mkdirSync(this.abs('artifacts'), { recursive: true })
+    const pdf = await renderIssuedPdf(
+      this.issuedBook(manual.id),
+      { kind: 'regulator', figure: figureResolver(this.root, manual.id) },
+      {
+        persistLedger: (ledger) => this.writeLedger(manual.id, ledger),
+        rehydrate: () => this.issuedBook(manual.id),
+      },
+    )
+    writeFileSync(this.abs(artifactRel), pdf.bytes)
+    issue.manual_artifact = {
+      file: artifactRel,
+      sha256: createHash('sha256').update(pdf.bytes).digest('hex'),
+    }
+    this.writeIssue(issue)
 
     change.status = 'launched'
     change.target_revision = issueId

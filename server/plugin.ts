@@ -387,7 +387,7 @@ async function handle(repo: Repo, appRoot: string, req: IncomingMessage, res: Se
 
   if (method === 'POST' && parts[0] === 'changes' && parts[2] === 'issue') {
     const body = await readJson<{ effective?: string }>(req)
-    sendJson(res, 200, repo.issueFull(parts[1], body.effective ?? ''))
+    sendJson(res, 200, await repo.issueFull(parts[1], body.effective ?? ''))
     return
   }
 

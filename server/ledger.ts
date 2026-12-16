@@ -132,6 +132,9 @@ export function schemeForLeaf(
   if (leaf.managed === 'ror' || leaf.managed === 'lep' || leaf.managed === 'toc' || leaf.managed === 'les') {
     return 'roman-front'
   }
+  if (/^cover(?:\s+page)?$/i.test(leaf.title.trim()) || /-cover$/i.test(leaf.id)) {
+    return 'letter-cover'
+  }
   if (/^Appendix\s+[A-Z]\b/i.test(leaf.title)) return 'section-page'
   if (/^Section\s+\d+\b/i.test(leaf.title)) return 'chapter-page'
   const body = regions.find((region) => region.name === 'body')
@@ -636,6 +639,56 @@ function romanToInt(value: string): number {
     total += cur < next ? -cur : cur
   }
   return total
+}
+
+export function applyLaunchToLedger(
+  ledger: BookLedger,
+  input: {
+    revNum: number
+    touchedIds: ReadonlySet<string>
+    deletedIds?: ReadonlySet<string>
+    manual: ManualRecord
+    sections: SectionSummary[]
+  },
+): BookLedger {
+  const { revNum, touchedIds, manual, sections } = input
+  const deletedIds = input.deletedIds ?? new Set<string>()
+  const managedKinds = new Map(sections.map((s) => [s.id, s.managed]))
+  const byId = new Map(ledger.leaves.map((leaf) => [leaf.id, leaf]))
+  const seeded = seedLedger(manual, sections)
+  const seededById = new Map(seeded.leaves.map((leaf) => [leaf.id, leaf]))
+
+  const updated: LedgerLeaf[] = ledger.leaves.map((leaf) => {
+    if (deletedIds.has(leaf.id)) {
+      return {
+        ...leaf,
+        pages: leaf.pages.map((page) => ({ ...page, omitted: true, printed_as: null })),
+      }
+    }
+    const managed = managedKinds.get(leaf.id) ?? null
+    const bump =
+      touchedIds.has(leaf.id) || (managed != null && (managed === 'ror' || managed === 'lep' || managed === 'toc'))
+    if (!bump) return leaf
+    const pages = leaf.pages.map((page) =>
+      page.omitted
+        ? page
+        : { ...page, rev_content: revNum, rev_page: revNum, dagger: false, overflow: false, reflow_of: null },
+    )
+    return { ...leaf, rev_content: revNum, pages }
+  })
+
+  for (const section of sections) {
+    if (byId.has(section.id) || deletedIds.has(section.id)) continue
+    const fresh = seededById.get(section.id)
+    if (!fresh) continue
+    updated.push({
+      ...fresh,
+      rev_content: revNum,
+      pages: fresh.pages.map((page) => ({ ...page, rev_content: revNum, rev_page: revNum })),
+    })
+  }
+
+  return { ...ledger, leaves: updated }
 }
 
 export function leafSlots(ledger: BookLedger | null, sectionId: string): LedgerPage[] {

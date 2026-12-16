@@ -379,7 +379,7 @@ async function main(argv: string[]): Promise<number> {
       const tokens = sub === undefined ? rest : [sub, ...rest]
       const id = requirePositional(tokens, 0, 'change id')
       const opts = parseOpts(tokens.slice(1))
-      return emit(json, repo.issueFull(id, requireOpt(opts, 'effective')), formatIssue)
+      return emit(json, await repo.issueFull(id, requireOpt(opts, 'effective')), formatIssue)
     }
 
     if (cmd === 'tr' && sub === 'issue') {

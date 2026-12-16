@@ -18,7 +18,7 @@ export function inferManagedKind(title: string, explicit?: string | null): Manag
   const raw = (explicit ?? '').trim().toLowerCase()
   if (isManagedKind(raw)) return raw
   const text = title.trim()
-  if (/record of revisions?/i.test(text)) return 'ror'
+  if (/record of (?:permanent )?revisions?/i.test(text)) return 'ror'
   if (/list of effective pages/i.test(text)) return 'lep'
   if (/list of effective sections/i.test(text)) return 'les'
   if (/table of contents/i.test(text)) return 'toc'

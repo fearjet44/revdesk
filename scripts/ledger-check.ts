@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -22,7 +23,7 @@ import {
 import { scaffoldCatalog } from '../server/ingest.ts'
 import { inferStart, slotCompare, slotFamily, type ManagedLeafInput } from '../server/managed.ts'
 import { renderIssuedPdf } from '../server/print.ts'
-import { Repo } from '../server/repo.ts'
+import { Repo, withFrontmatter } from '../server/repo.ts'
 import { toolPath } from '../server/tools.ts'
 import type { ManualRecord, SectionSummary } from '../server/types.ts'
 
@@ -428,6 +429,173 @@ check(
   (longCoverAssigned.pages.get('cover') ?? []).map((p) => p.slot).join(' ') === 'A B C D E F G H I',
   (longCoverAssigned.pages.get('cover') ?? []).map((p) => p.slot).join(' '),
 )
+
+// #54: Cover leaf without lep_start defaults to letter-cover and does not collide with Section 1 (1-1).
+const noStartCover = leafIn('gom-cover', null)
+check('cover leaf without start is letter-cover', schemeForLeaf({ ...noStartCover, title: 'Cover' }, []) === 'letter-cover')
+const fallbackCoverLedger = seedLedger(
+  miniManual([]),
+  summaries([
+    { ...noStartCover, title: 'Cover' },
+    { ...leafIn('gom-1', '1-1'), title: 'Section 1 — Policy' },
+  ]),
+)
+check(
+  'fallback seedLedger gives cover C and section 1 slot 1-1 without collision',
+  ledgerLeafOf(fallbackCoverLedger, 'gom-cover').pages[0]?.slot === 'C' &&
+    ledgerLeafOf(fallbackCoverLedger, 'gom-1').pages[0]?.slot === '1-1',
+)
+
+// #56: Full launch bumps touched leaf ledger rev_content/rev_page, snapshots all book sections, and hashes real PDF artifact.
+const launchDir = mkdtempSync(path.join(tmpdir(), 'revdesk-ledger-launch-'))
+try {
+  const sections = path.join(launchDir, 'manuals', 'mini', 'sections')
+  mkdirSync(sections, { recursive: true })
+  writeFileSync(
+    path.join(launchDir, 'manuals', 'mini', 'manual.yaml'),
+    `id: mini
+title: Mini LEP
+abbrev: MINI
+control_class: internal
+owner: Chief Pilot
+authority: chief-pilot
+instrument_required: true
+current_issued: MINI-R1
+next_revision: 2
+effective: 2026-01-01
+pagination:
+  control_surface: lep
+  lep_inferred: false
+  regions:
+    - name: cover
+      scheme: letter-cover
+    - name: front-matter
+      scheme: roman-front
+    - name: body
+      scheme: chapter-page
+`,
+  )
+  const writeLeaf = (file: string, id: string, title: string, start: string | null, managed: string | null, body: string) =>
+    writeFileSync(
+      path.join(sections, file),
+      `---
+id: ${id}
+title: ${title}
+rev_last_changed: R1
+${managed ? `managed: ${managed}\n` : ''}${start ? `lep_start: ${start}\n` : ''}---
+
+${body}
+`,
+    )
+  writeLeaf('000-cover.md', 'mini-cover', 'Cover', null, null, 'Cover page text.')
+  writeLeaf('010-ropr.md', 'mini-ropr', 'Record of Permanent Revisions', 'i', 'ror', 'Automatically managed.')
+  writeLeaf('020-lep.md', 'mini-lep', 'List of Effective Pages', 'ii', 'lep', 'Automatically managed.')
+  writeLeaf('100-one.md', 'mini-1', 'Section 1 — Policy', '1-1', null, 'Original section one text.')
+  writeLeaf('200-two.md', 'mini-2', 'Section 2 — Ops', '2-1', null, 'Untouched section two text.')
+  mkdirSync(path.join(launchDir, 'control', 'issues'), { recursive: true })
+  writeFileSync(
+    path.join(launchDir, 'control', 'issues', 'MINI-R1.yaml'),
+    `id: MINI-R1
+kind: full
+state: launched
+manual: mini
+revision: 1
+control_class: internal
+supersedes: null
+change: CHG-BASELINE
+effective: "2026-01-01"
+instrument:
+  type: not-on-file
+  authority: chief-pilot
+  file: null
+  sha256: null
+  dated: "2026-01-01"
+manual_artifact:
+  file: artifacts/MINI-R1.pdf
+  sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+git_tag: issued/MINI/1
+source_commit: null
+incorporated_trs: []
+launched_at: "2026-01-01T00:00:00.000Z"
+summary: Baseline
+sections:
+  - id: mini-cover
+    title: Cover
+    rev_last_changed: R1
+  - id: mini-ropr
+    title: Record of Permanent Revisions
+    rev_last_changed: R1
+  - id: mini-lep
+    title: List of Effective Pages
+    rev_last_changed: R1
+  - id: mini-1
+    title: Section 1 — Policy
+    rev_last_changed: R1
+  - id: mini-2
+    title: Section 2 — Ops
+    rev_last_changed: R1
+`,
+  )
+
+  const repo = new Repo(launchDir)
+  const initialRows: LepSourceRow[] = [
+    row('C', 0, 'COVER'),
+    row('i', 1, 'FRONT'),
+    row('ii', 1, 'FRONT'),
+    row('1-1', 1, 'SECTION 1'),
+    row('2-1', 0, 'SECTION 2'),
+  ]
+  repo.writeLedger('mini', seedLedger(repo.readManual('mini'), repo.listSections('mini'), { lep: initialRows }))
+
+  const chg = repo.startChange({
+    manual: 'mini',
+    title: 'Amend Section 1 for R2',
+    reason: 'Verify launch ledger bump',
+    kind: 'rev',
+    sectionIds: ['mini-1'],
+  })
+  const working = repo.readSection(chg.touched[0].working)
+  repo.saveWorkingSection(
+    chg.id,
+    'mini-1',
+    withFrontmatter(working.meta, 'Updated section one text for revision two.\n'),
+    { mark: 'RF', note: 'Update' },
+  )
+  repo.transition(chg.id, 'submit')
+  repo.transition(chg.id, 'approve')
+  const letterPath = path.join(launchDir, 'letter.txt')
+  writeFileSync(letterPath, 'Internal acceptance memo for MINI-R2.\n')
+  repo.attachInstrument(chg.id, { file: letterPath, type: 'internal-letter', authority: 'chief-pilot', dated: '2026-12-15' })
+
+  const issued = await repo.issueFull(chg.id, '2026-12-16')
+  check('launch: issue lists full book sections (all 5)', issued.sections.length === 5, String(issued.sections.length))
+  check(
+    'launch: issue marks amended section R2 and untouched section R1',
+    issued.sections.find((s) => s.id === 'mini-1')?.rev_last_changed === 'R2' &&
+      issued.sections.find((s) => s.id === 'mini-2')?.rev_last_changed === 'R1',
+  )
+  const pdfAbs = path.join(launchDir, issued.manual_artifact.file)
+  const pdfBytes = readFileSync(pdfAbs)
+  const realSha = createHash('sha256').update(pdfBytes).digest('hex')
+  check('launch: real PDF written and hashed', pdfBytes.subarray(0, 5).toString('utf8') === '%PDF-' && issued.manual_artifact.sha256 === realSha && realSha !== '0'.repeat(64))
+  const afterLaunch = repo.readLedger('mini')
+  check(
+    'launch: ledger bumped amended leaf rev_content and rev_page to 2',
+    ledgerLeafOf(afterLaunch, 'mini-1').rev_content === 2 &&
+      ledgerLeafOf(afterLaunch, 'mini-1').pages[0]?.rev_page === 2,
+  )
+  check(
+    'launch: untouched leaf kept rev_content 1 and Original rev_page 0',
+    ledgerLeafOf(afterLaunch, 'mini-2').rev_content === 1 &&
+      ledgerLeafOf(afterLaunch, 'mini-2').pages[0]?.rev_page === 0,
+  )
+  check('launch: crewSection can open untouched section on new issue', repo.crewSection(issued.id, 'mini-2').meta.id === 'mini-2')
+} catch (error) {
+  failed += 1
+  console.error(`FAIL full launch ledger/artifact — ${error instanceof Error ? error.message : error}`)
+} finally {
+  rmSync(launchDir, { recursive: true, force: true })
+}
 
 if (failed) {
   console.error(`${failed} failed`)

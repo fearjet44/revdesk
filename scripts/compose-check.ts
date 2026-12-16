@@ -19,11 +19,11 @@ function shaOf(file: string): string {
   return createHash('sha256').update(readFileSync(file)).digest('hex')
 }
 
-function withCopy(fn: (repo: Repo, dir: string) => void) {
+async function withCopy(fn: (repo: Repo, dir: string) => Promise<void> | void) {
   const dir = mkdtempSync(path.join(tmpdir(), 'revdesk-compose-'))
   cpSync(path.resolve('fixtures/tiny-gom'), dir, { recursive: true })
   try {
-    fn(new Repo(dir), dir)
+    await fn(new Repo(dir), dir)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -31,7 +31,7 @@ function withCopy(fn: (repo: Repo, dir: string) => void) {
 
 const lorem = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n'
 
-withCopy((repo, dir) => {
+await withCopy(async (repo, dir) => {
   const before = repo.readChange('CHG-014')
   check('request starts with no instrument', before.instrument == null)
   check('request starts approved', before.status === 'approved')
@@ -66,7 +66,7 @@ withCopy((repo, dir) => {
   check('change yaml omits body', onDisk.correspondence?.body == null)
 
   try {
-    repo.issueFull('CHG-014', '2026-09-15')
+    await repo.issueFull('CHG-014', '2026-09-15')
     check('request cannot satisfy issue', false)
   } catch (error) {
     check(
@@ -95,11 +95,13 @@ withCopy((repo, dir) => {
   })
   check('inbound attach still works after request', Boolean(attached.instrument))
   check('request kept beside inbound', attached.correspondence?.kind === 'request')
-  const issued = repo.issueFull('CHG-014', '2026-09-15')
+  const issued = await repo.issueFull('CHG-014', '2026-09-15')
   check('inbound launch after request', issued.id === 'GOM-R14')
+  check('inbound launch hashes real PDF artifact', issued.manual_artifact.sha256 === shaOf(path.join(dir, issued.manual_artifact.file)) && issued.manual_artifact.sha256 !== '0'.repeat(64))
+  check('inbound launch lists all book sections', issued.sections.length === 2)
 })
 
-withCopy((repo) => {
+await withCopy((repo) => {
   const opened = repo.transition('CHG-014', 'open-letter')
   check('open-letter sets approval-requested', opened.status === 'approval-requested')
   check('open-letter does not attach instrument', opened.instrument == null)
@@ -107,7 +109,7 @@ withCopy((repo) => {
   check('open-letter is idempotent', again.status === 'approval-requested')
 })
 
-withCopy((repo, dir) => {
+await withCopy((repo, dir) => {
   const composed = repo.composeLetter('CHG-014', {
     to: 'File',
     from: 'Chief Pilot',
@@ -132,7 +134,7 @@ withCopy((repo, dir) => {
   check('tr launch copy matches memo bytes', Buffer.compare(stored, launchedCopy) === 0)
 })
 
-withCopy((repo, dir) => {
+await withCopy(async (repo, dir) => {
   writeFileSync(
     path.join(dir, 'manuals/gom/manual.yaml'),
     readFileSync(path.join(dir, 'manuals/gom/manual.yaml'), 'utf8').replace(
@@ -167,12 +169,12 @@ withCopy((repo, dir) => {
   )
   const abs = path.join(dir, composed.instrument!.file)
   check('internal instrument sha is composed bytes', composed.instrument?.sha256 === shaOf(abs))
-  const issued = repo.issueFull(opened.id, '2026-09-15')
+  const issued = await repo.issueFull(opened.id, '2026-09-15')
   check('internal memo launches', issued.id === 'GOM-R14')
   check('launched instrument is the memo', issued.instrument.file.endsWith('-memo.md'))
 })
 
-withCopy((repo) => {
+await withCopy((repo) => {
   try {
     repo.composeLetter('CHG-014', {
       to: 'File',
