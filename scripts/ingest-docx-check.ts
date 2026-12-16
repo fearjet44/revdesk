@@ -565,6 +565,124 @@ const blockTypes = (doc: JSONContent) => (doc.content ?? []).map((n) => (n.type 
     `${overlap(bag(rawTokens), bag(leafTokens))}/${rawTokens.length}`,
   )
 }
+{
+  // #55: non-table LEPs (cell-per-paragraph and tabbed multi-column) parse without sweeping LEP rows into dropped lines.
+  check(
+    'LEP date: 2-digit US, ISO, and Month DD YYYY',
+    lepDate('02/15/24') === '2024-02-15' &&
+      lepDate('2023-10-06') === '2023-10-06' &&
+      lepDate('August 31, 2021') === '2021-08-31',
+  )
+  check(
+    'LEP revision: hyphenated Rev-0, R-36, Amendment No. 20',
+    lepRevision('Rev-0') === 0 && lepRevision('R-36') === 36 && lepRevision('Amendment No. 20') === 20,
+  )
+
+  const cellPerParaDoc: DocxNode = {
+    type: 'document',
+    children: [
+      P('GENERAL OPERATIONS MANUAL'),
+      P('List of Effective Pages'),
+      P('Section'),
+      P('Page No.'),
+      P('Rev No.'),
+      P('Date'),
+      P('Preface'),
+      P('i'),
+      P('Rev 5'),
+      P('31-Aug-2021'),
+      P('ii'),
+      P('Rev 5'),
+      P('31-Aug-2021'),
+      P('Section 1'),
+      P('1-1'),
+      P('Original'),
+      P('01-Jan-2020'),
+      P('1-2'),
+      P('Rev 5'),
+      P('31-Aug-2021'),
+      // Running page footer at bottom of LEP page ii should not become a duplicate row or dropped line.
+      P('ii'),
+      P('Revision 5  31-Aug-2021'),
+      P('Section 1: General', { style: 'Heading 1' }),
+      P('Operational policy text.'),
+      P('1-1'),
+      P('Revision 5 31-Aug-2021'),
+    ],
+  }
+  const cellWalk = await walkDocx(cellPerParaDoc, {
+    sections: [{ kind: 'section', number: '1', start: '1-1' }],
+  })
+  check(
+    'model: cell-per-paragraph LEP parses every row with rev and date',
+    JSON.stringify(cellWalk.lep_rows.map((r) => [r.slot, r.rev, r.date])) ===
+      JSON.stringify([
+        ['i', 5, '2021-08-31'],
+        ['ii', 5, '2021-08-31'],
+        ['1-1', 0, '2020-01-01'],
+        ['1-2', 5, '2021-08-31'],
+      ]),
+    JSON.stringify(cellWalk.lep_rows),
+  )
+  check(
+    'model: cell-per-paragraph LEP builds roman-front and chapter-page regions',
+    cellWalk.regions.some((r) => r.scheme === 'roman-front' && r.slots?.join(',') === 'i,ii') &&
+      cellWalk.regions.some((r) => r.scheme === 'chapter-page'),
+    JSON.stringify(cellWalk.regions),
+  )
+  check(
+    'model: managed LEP rows are not swept into dropped_lines',
+    cellWalk.dropped.length === 2 &&
+      cellWalk.dropped.some((d) => d.text === '1-1' && d.count === 1 && d.reason === 'page-label') &&
+      cellWalk.dropped.some((d) => d.text === 'Revision 5 31-Aug-2021' && d.count === 1 && d.reason === 'revision-footer'),
+    JSON.stringify(cellWalk.dropped),
+  )
+  check(
+    'model: managed LEP lines are not listed in repeated_lines',
+    !cellWalk.repeated_lines.some((r) => r.text === 'Rev 5' || r.text === '31-Aug-2021'),
+    JSON.stringify(cellWalk.repeated_lines),
+  )
+
+  const tabbedLine = (...parts: string[]): DocxNode => ({
+    type: 'paragraph',
+    children: parts.flatMap((part, i) => [
+      ...(i ? [{ type: 'run', children: [{ type: 'tab' }] }] : []),
+      { type: 'run', children: [{ type: 'text', value: part }] },
+    ]),
+  })
+  const tabbedDoc: DocxNode = {
+    type: 'document',
+    children: [
+      P('GENERAL OPERATIONS MANUAL'),
+      P('List of Effective Pages'),
+      tabbedLine('Page', 'Revision', 'Date', 'Page', 'Revision', 'Date'),
+      tabbedLine('A', 'ONEL', '12/31/2025', '1-1', 'Rev-0', '02/15/24'),
+      tabbedLine('i', '12/31/2025', 'Amendment 20', '1-2', 'R-36', '2023-10-06'),
+      tabbedLine('E-1-2', 'Original', '12/31/2025'),
+      P('Section 1: General', { style: 'Heading 1' }),
+      P('Operational policy text.'),
+    ],
+  }
+  const tabbedWalk = await walkDocx(tabbedDoc, {
+    sections: [{ kind: 'section', number: '1', start: '1-1' }],
+  })
+  check(
+    'model: 2-column tabbed LEP preserves column reading order and parses mixed rev/date styles',
+    JSON.stringify(tabbedWalk.lep_rows.map((r) => [r.slot, r.rev, r.rev_text, r.date])) ===
+      JSON.stringify([
+        ['A', null, 'ONEL', '2025-12-31'],
+        ['i', 20, 'Amendment 20', '2025-12-31'],
+        ['1-1', 0, 'Rev-0', '2024-02-15'],
+        ['1-2', 36, 'R-36', '2023-10-06'],
+      ]),
+    JSON.stringify(tabbedWalk.lep_rows),
+  )
+  check(
+    'model: typo slot in tabbed LEP is held, not copied',
+    tabbedWalk.lep_held.some((h) => h.slot === 'E-1-2') && tabbedWalk.lep_unmatched.includes('E-1-2'),
+    JSON.stringify(tabbedWalk.lep_held),
+  )
+}
 
 if (failed) {
   console.error(`ingest-docx-check: ${failed} failed`)

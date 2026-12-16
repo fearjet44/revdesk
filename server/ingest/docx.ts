@@ -362,12 +362,22 @@ export type WalkOptions = { sections?: DocxSectionRef[] }
 
 export async function walkDocx(root: DocxNode, options: WalkOptions = {}): Promise<DocxWalk> {
   const blocks = flatten(root.children ?? [], true)
-  const repeated = markRunningLines(blocks)
+  markRunningLines(blocks)
   const toc = findToc(blocks)
   const entries = toc?.entries ?? []
   const median = medianSize(blocks)
   const drafts = splitLeaves(blocks, toc, entries)
-  const dropped = droppedLines(blocks)
+  // Managed leaves (ROR, LEP, LES, TOC) are regenerated and their paragraphs may be LEP rows,
+  // not running footers: clear any running-line flags on them before reporting or parsing LEP rows.
+  for (const draft of drafts) {
+    if (!draft.managed) continue
+    for (const block of draft.blocks) {
+      if (block.kind === 'para') block.dropped = undefined
+    }
+  }
+  const nonManagedBlocks = drafts.filter((d) => !d.managed).flatMap((d) => d.blocks)
+  const dropped = droppedLines(nonManagedBlocks)
+  const repeated = repeatedLines(nonManagedBlocks)
   const sectionPrefixes = new Set<string>()
   for (const draft of drafts) {
     if (draft.kind === 'front' || !draft.number) continue
@@ -421,25 +431,31 @@ export async function walkDocx(root: DocxNode, options: WalkOptions = {}): Promi
  * Running heads sit in Word's header parts, which the reader skips. What lands in the body and is dropped:
  * page labels, revision footers, and the blank-page marker. Short lines that repeat are kept and listed.
  */
-function markRunningLines(blocks: Block[]): RepeatedLine[] {
-  const counts = new Map<string, number>()
+function markRunningLines(blocks: Block[]): void {
   const candidates = blocks.filter(
     (b): b is Para => b.kind === 'para' && b.top && !b.numbering && collapse(b.text).length > 0 && collapse(b.text).length <= 80,
   )
-  for (const para of candidates) {
-    const key = collapse(para.text)
-    counts.set(key, (counts.get(key) ?? 0) + 1)
-  }
   for (const para of candidates) {
     const key = collapse(para.text)
     if (PAGE_LABEL.some((re) => re.test(key))) para.dropped = 'page-label'
     else if (REVISION_FOOTER.some((re) => re.test(key))) para.dropped = 'revision-footer'
     else if (BLANK_PAGE.test(key)) para.dropped = 'blank-page'
   }
-  const kept = candidates.filter((para) => !para.dropped).map((para) => collapse(para.text))
-  return [...new Set(kept)]
-    .filter((text) => (counts.get(text) ?? 0) >= 3)
-    .map((text) => ({ text, count: counts.get(text) ?? 0 }))
+}
+
+function repeatedLines(blocks: Block[]): RepeatedLine[] {
+  const counts = new Map<string, number>()
+  const candidates = blocks.filter(
+    (b): b is Para =>
+      b.kind === 'para' && b.top && !b.numbering && !b.dropped && collapse(b.text).length > 0 && collapse(b.text).length <= 80,
+  )
+  for (const para of candidates) {
+    const key = collapse(para.text)
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .filter(([, count]) => count >= 3)
+    .map(([text, count]) => ({ text, count }))
 }
 
 function droppedLines(blocks: Block[]): DroppedLine[] {
@@ -535,6 +551,23 @@ function splitLeaves(blocks: Block[], toc: ReturnType<typeof findToc>, entries: 
       const appendix = afterToc && !section ? text.match(APPENDIX_LINE) : null
       const hit = section ?? appendix
       if (hit) {
+        // Inside a non-table LEP, a bare group label ("Section 1") followed by an LEP page/rev row
+        // or a single-line LEP row starting with "Section 1" stays inside the LEP leaf.
+        const trailing = collapse(hit[2]).replace(/^[:.\-–—\s]+/, '')
+        if (current.managed === 'lep') {
+          if (parseLepLineRows(block.text).length > 0) {
+            current.blocks.push(block)
+            continue
+          }
+          if (!trailing) {
+            const nextPara = blocks.slice(i + 1).find((b): b is Para => b.kind === 'para' && collapse(b.text).length > 0)
+            const nextVal = nextPara ? collapse(nextPara.text) : ''
+            if (isLepPageToken(nextVal) || lepRevision(nextVal) !== null || parseLepLineRows(nextPara?.text ?? '').length > 0) {
+              current.blocks.push(block)
+              continue
+            }
+          }
+        }
         const kind = section ? 'section' : 'appendix'
         const number = section ? sectionNumber(hit[1]) : hit[1].toUpperCase()
         const id = `${kind}:${number}`
@@ -670,23 +703,181 @@ const MONTH_NUMBER: Record<string, string> = {
   jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
 }
 
-/** `12/31/2025` or `31-Dec-2025` as ISO; anything else null. */
+/** `12/31/2025`, `02/15/24`, `2025-12-31`, `31-Dec-2025`, or `December 31, 2025` as ISO; anything else null. */
 export function lepDate(text: string): string | null {
-  const us = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/)
-  if (us) return `${us[3]}-${us[1].padStart(2, '0')}-${us[2].padStart(2, '0')}`
-  const dmy = text.match(/^(\d{1,2})[-\s]([A-Za-z]{3})[A-Za-z]*[-\s,]+(\d{4})$/)
+  const s = text.trim()
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s
+  const us = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/)
+  if (us) {
+    const year = us[3].length === 2 ? `20${us[3]}` : us[3]
+    return `${year}-${us[1].padStart(2, '0')}-${us[2].padStart(2, '0')}`
+  }
+  const dmy = s.match(/^(\d{1,2})[-\s]([A-Za-z]{3})[A-Za-z]*[-\s,]+(\d{4})$/)
   const month = dmy ? MONTH_NUMBER[dmy[2].toLowerCase()] : undefined
   if (dmy && month) return `${dmy[3]}-${month}-${dmy[1].padStart(2, '0')}`
+  const mdy = s.match(/^([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),?\s+(\d{4})$/)
+  const mdyMonth = mdy ? MONTH_NUMBER[mdy[1].toLowerCase()] : undefined
+  if (mdy && mdyMonth) return `${mdy[3]}-${mdyMonth}-${mdy[2].padStart(2, '0')}`
   return null
 }
 
-/** `ORIGINAL` is 0; `ONE` … `TWENTY`, `3`, `Rev 3`, `R3`, `Revision Three` are that number; anything else null. */
+/** `ORIGINAL` is 0; `ONE` … `TWENTY`, `3`, `Rev 3`, `Rev-0`, `R5`, `R-36`, `Amendment 20` are that number; else null. */
 export function lepRevision(text: string): number | null {
   const cell = text.trim().replace(/\.$/, '')
   if (/^orig(inal)?$/i.test(cell)) return 0
-  const body = cell.replace(/^(?:rev(?:ision)?\.?\s*(?:no\.?\s*)?|r(?=\d))/i, '').trim()
+  const body = cell
+    .replace(/^(?:rev(?:ision)?[.\-\s]*(?:no\.?\s*)?|amendment(?:\s+no\.?)?[.\-\s]*|r-?(?=\d))/i, '')
+    .trim()
   if (/^\d{1,3}$/.test(body)) return Number(body)
   return WORD_NUMBERS[body.toLowerCase()] ?? null
+}
+
+function isLepPageToken(token: string): boolean {
+  const s = token.trim()
+  if (!s || lepDate(s) !== null) return false
+  if (/^(?:orig(?:inal)?|rev(?:ision)?\b|amend(?:ment)?\b|\d+)$/i.test(s)) return false
+  if (/^[A-Za-z]$/.test(s) || isRoman(s)) return true
+  if (/^\d{1,2}-\d{1,3}$/.test(s)) return true
+  if (/^[A-Z]{1,3}(?:-[A-Z0-9]{1,3})?-\d{1,3}$/.test(s)) return true
+  return false
+}
+
+const EXPLICIT_REV = /^(?:orig(?:inal)?|rev(?:ision)?[.\-\s]*(?:no\.?\s*)?\d{1,3}|amendment(?:\s+no\.?)?[.\-\s]*\d{1,3}|r-?\d{1,3})$/i
+
+type ParagraphLepRow = { page: string; rev: string; date: string }
+
+/** Parse one line containing one or more tabbed/multi-spaced LEP rows (`page  rev  date` or `page  date  rev`). */
+function parseLepLineRows(line: string): ParagraphLepRow[] {
+  const trimmed = line.trim()
+  if (!trimmed || REVISION_FOOTER.some((re) => re.test(trimmed))) return []
+  let parts = trimmed.includes('\t')
+    ? trimmed.split(/\t+/).map((p) => collapse(p)).filter(Boolean)
+    : trimmed.split(/\s{2,}/).map((p) => collapse(p)).filter(Boolean)
+  if (parts.length < 2) {
+    // Fall back to single-space rows like `1-1 Rev 5 31-Aug-2021` or `1-1 Original 12/31/2025`.
+    const m = trimmed.match(
+      /^(?:(?:Section|Chapter|Appendix)\s+[A-Z0-9-]+\s+)?(\S+)\s+((?:Rev(?:ision)?[.\-\s]*(?:No\.?\s*)?\d{1,3}|Amendment(?:\s+No\.?)?[.\-\s]*\d{1,3}|R-?\d{1,3}|Orig(?:inal)?))\s+(.+)$/i,
+    )
+    if (m && isLepPageToken(m[1]) && lepDate(m[3]) !== null) {
+      return [{ page: m[1], rev: m[2], date: m[3] }]
+    }
+    const md = trimmed.match(
+      /^(?:(?:Section|Chapter|Appendix)\s+[A-Z0-9-]+\s+)?(\S+)\s+(\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{2,4}|\d{1,2}[-\s][A-Za-z]{3,9}[-\s,]\d{4})\s+(.+)$/i,
+    )
+    if (md && isLepPageToken(md[1]) && lepDate(md[2]) !== null && lepRevision(md[3]) !== null) {
+      return [{ page: md[1], rev: md[3], date: md[2] }]
+    }
+    return []
+  }
+  if (lepHeader(parts)) return []
+  const rows: ParagraphLepRow[] = []
+  for (let i = 0; i < parts.length; ) {
+    const tok = parts[i]
+    if (!isLepPageToken(tok)) {
+      i += 1
+      continue
+    }
+    const a = parts[i + 1] ?? ''
+    const b = parts[i + 2] ?? ''
+    if (a && b && lepRevision(a) !== null && lepDate(b) !== null) {
+      rows.push({ page: tok, rev: a, date: b })
+      i += 3
+      continue
+    }
+    if (a && b && lepDate(a) !== null && lepRevision(b) !== null) {
+      rows.push({ page: tok, rev: b, date: a })
+      i += 3
+      continue
+    }
+    // Unreadable revision typo with a valid date cell (e.g. `A  ONEL  12/31/2025`).
+    if (a && b && !isLepPageToken(a) && lepDate(b) !== null) {
+      rows.push({ page: tok, rev: a, date: b })
+      i += 3
+      continue
+    }
+    if (a && EXPLICIT_REV.test(a)) {
+      rows.push({ page: tok, rev: a, date: '' })
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return rows
+}
+
+/**
+ * Parse LEP rows from paragraphs when the LEP leaf has no Word tables (e.g. tabbed Word LEPs
+ * or LibreOffice PDF-to-DOCX exports where each cell is its own paragraph).
+ */
+function parseParagraphLep(
+  blocks: Block[],
+  take: (page: string, cells: { rev: string; date: string; group: string | null } | null) => void,
+): void {
+  const lines: string[] = []
+  for (const block of blocks) {
+    if (block.kind !== 'para') continue
+    for (const rawLine of block.text.split('\n')) {
+      const cleaned = rawLine.trim()
+      if (cleaned) lines.push(cleaned)
+    }
+  }
+  if (!lines.length) return
+
+  // Pass 1: single-line tabbed or multi-spaced rows (buffers multi-column lines per column so col 1 precedes col 2).
+  let lineHits = 0
+  const cols: ParagraphLepRow[][] = []
+  const flushCols = () => {
+    for (const col of cols) {
+      for (const row of col) take(row.page, { rev: row.rev, date: row.date, group: null })
+    }
+    cols.length = 0
+  }
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (lepHeader(trimmed.includes('\t') ? trimmed.split(/\t+/).map((p) => collapse(p)) : trimmed.split(/\s{2,}/).map((p) => collapse(p)))) {
+      flushCols()
+      continue
+    }
+    const parsed = parseLepLineRows(line)
+    if (!parsed.length) continue
+    lineHits += parsed.length
+    parsed.forEach((row, colIdx) => {
+      if (!cols[colIdx]) cols[colIdx] = []
+      cols[colIdx].push(row)
+    })
+  }
+  flushCols()
+  if (lineHits > 0) return
+
+  // Pass 2: cell-per-paragraph stream (LibreOffice Writer PDF import emits one paragraph per cell).
+  const cells = lines
+    .map((l) => collapse(l))
+    .filter((c) => c && !REVISION_FOOTER.some((re) => re.test(c)))
+  for (let i = 0; i < cells.length; ) {
+    const tok = cells[i]
+    if (!isLepPageToken(tok)) {
+      i += 1
+      continue
+    }
+    const a = cells[i + 1] ?? ''
+    const b = cells[i + 2] ?? ''
+    if (a && b && lepRevision(a) !== null && lepDate(b) !== null) {
+      take(tok, { rev: a, date: b, group: null })
+      i += 3
+      continue
+    }
+    if (a && b && lepDate(a) !== null && lepRevision(b) !== null) {
+      take(tok, { rev: b, date: a, group: null })
+      i += 3
+      continue
+    }
+    if (a && b && !isLepPageToken(a) && lepDate(b) !== null) {
+      take(tok, { rev: a, date: b, group: null })
+      i += 3
+      continue
+    }
+    i += 1
+  }
 }
 
 /**
@@ -773,6 +964,9 @@ function lepSlots(drafts: DocxLeafDraft[], prefixes: Set<string>) {
         take(page, { rev: row[set.rev] ?? '', date: row[set.date] ?? '', group })
       }
     }
+  }
+  if (out.rows.length === 0 && out.held.length === 0) {
+    parseParagraphLep(lep.blocks, take)
   }
   return out
 }
