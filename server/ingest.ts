@@ -75,7 +75,7 @@ export type IngestClassification = {
   control_surface: ControlSurface
   control_class_guess: ControlClassGuess | null
   house_style: HouseStyle
-  kind_guess: 'gom' | 'training-program' | 'unknown'
+  kind_guess: 'gom' | 'iom' | 'training-program' | 'unknown'
   pagination: {
     control_surface: ControlSurface
     lep_inferred: boolean
@@ -281,8 +281,11 @@ export function classifyFromText(
   const signals: string[] = []
   const hasLep = hasHeading(text, 'List of Effective Pages')
   const hasLes = hasHeading(text, 'List of Effective Sections')
-  const hasRor = hasHeading(text, 'Record of Revision')
-  const hasToc = hasHeading(text, 'Table of Contents')
+  const hasRor =
+    hasHeading(text, 'Record of Revision') ||
+    hasHeading(text, 'Record of Permanent Revision') ||
+    hasHeading(text, 'Record of Amendment')
+  const hasToc = hasHeading(text, 'Table of Contents') || hasHeading(text, 'Contents')
   const hasNimblHead = /\b1\.1\.0\b/.test(text)
   const hasSectionOne = /section\s+1:/i.test(text)
   const hasRevFooter = /revision\s+\d+\s+\d{2}-[A-Za-z]{3}-\d{4}/i.test(text)
@@ -423,10 +426,19 @@ export function catalogFromClassification(report: IngestClassification): IngestC
   const title =
     kind === 'gom'
       ? 'General Operations Manual'
-      : kind === 'training-program'
-        ? 'Training Program'
-        : genericTitle(report.source.filename)
-  const abbrev = kind === 'gom' ? 'GOM' : kind === 'training-program' ? 'TP' : abbrevFrom(title)
+      : kind === 'iom'
+        ? 'International Operations Manual'
+        : kind === 'training-program'
+          ? 'Training Program'
+          : genericTitle(report.source.filename)
+  const abbrev =
+    kind === 'gom'
+      ? 'GOM'
+      : kind === 'iom'
+        ? 'IOM'
+        : kind === 'training-program'
+          ? 'TP'
+          : abbrevFrom(title)
   const id = slug(abbrev) || slug(title) || 'manual'
   const number = report.revision.number ?? 1
   const effective = isoFromRevDate(report.revision.date) ?? '2026-01-01'
@@ -957,159 +969,449 @@ export function formatClassification(report: IngestClassification): string {
 }
 
 function guessKind(text: string): IngestClassification['kind_guess'] {
-  const head = text.slice(0, 4000)
-  if (/training program/i.test(head) || /training program/i.test(text.slice(0, 12000))) {
-    if (/general operations manual|\bGOM\b/.test(head) && !/training program/i.test(head)) {
-      return 'gom'
-    }
-    if (/training program/i.test(head)) return 'training-program'
+  // Classify from cover / opening front matter only; never scan TOC entries or body prose for other manual names.
+  const rawHead = text.slice(0, 3500)
+  const cutoff = rawHead.search(
+    /(?:^|\n|\f)[ \t]*(?:(?:\*?[\dA-Z]+(?:\.[\dA-Z]+)*\.?[ \t]+)?(?:(?:master\s+)?table of contents|contents)\b|(?:section|chapter)\s*1\b)/i,
+  )
+  const cover = (cutoff > 0 ? rawHead.slice(0, cutoff) : rawHead).replace(/\s+/g, ' ')
+  const hits: Array<{ kind: IngestClassification['kind_guess']; index: number }> = []
+  const check = (kind: IngestClassification['kind_guess'], re: RegExp) => {
+    const m = re.exec(cover)
+    if (m) hits.push({ kind, index: m.index })
   }
-  if (/general operations manual|\bGOM\b/i.test(head)) return 'gom'
-  if (/training program/i.test(text)) return 'training-program'
-  return 'unknown'
+  check('gom', /\b(?:general|company)\s+operations?\s+manual\b|\bGOM\b/i)
+  check(
+    'iom',
+    /\binternational\s+operations?\s+(?:procedures?\s+)?manual\b|\boceanic\s+and\s+international\s+procedures?\b|\bIOPM\b|\bIOM\b/i,
+  )
+  check('training-program', /\b(?:flight\s+operations\s+)?training\s+(?:program|manual)\b|\bgeneral\s+training\s+manual\b/i)
+  if (!hits.length) return 'unknown'
+  hits.sort((a, b) => a.index - b.index)
+  return hits[0].kind
 }
 
 function guessClass(
   kind: IngestClassification['kind_guess'],
   text: string,
 ): ControlClassGuess | null {
-  if (/faa[\s-]*approved/i.test(text.slice(0, 8000)) && kind === 'training-program') return 'faa-approved'
+  const head = text.slice(0, 8000)
+  if (/faa[\s-]*approved/i.test(head) && kind === 'training-program') return 'faa-approved'
   if (kind === 'training-program') return 'faa-approved'
-  if (kind === 'gom') return 'faa-accepted'
-  if (/faa[\s-]*accepted/i.test(text.slice(0, 8000))) return 'faa-accepted'
+  if (kind === 'gom' || kind === 'iom') return 'faa-accepted'
+  if (/faa[\s-]*accepted/i.test(head)) return 'faa-accepted'
+  if (/faa[\s-]*approved/i.test(head)) return 'faa-approved'
   return null
 }
 
+const MONTH_NAME =
+  '(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)'
+const ANY_DATE_RE = new RegExp(
+  String.raw`\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}-${MONTH_NAME}-\d{2,4}|\d{1,2}\s+${MONTH_NAME}\s+\d{4}|${MONTH_NAME}\s+\d{1,2},?\s+\d{4}|\d{1,2}\/\d{1,2}\/\d{2,4})\b`,
+  'i',
+)
+
+function revLabelFor(word: string, n: number): string {
+  const lower = word.toLowerCase()
+  if (lower.startsWith('amend')) return `Amendment ${n}`
+  if (lower.startsWith('reissue')) return `Reissue ${n}`
+  return `Revision ${n}`
+}
+
 function extractRevision(text: string): IngestClassification['revision'] {
-  const counts = new Map<number, number>()
-  const dateFor = new Map<number, string>()
-  const re = /Revision\s+(\d+)\s+(\d{2}-[A-Za-z]{3}-\d{4})/g
-  for (const match of text.matchAll(re)) {
-    const n = Number(match[1])
-    counts.set(n, (counts.get(n) ?? 0) + 1)
-    if (!dateFor.has(n)) dateFor.set(n, match[2])
+  // 1. Explicit declaration on the cover / opening front matter (stop before any ROR/LEP/LES/TOC table).
+  const rawHead = text.slice(0, 3500)
+  const frontTable = rawHead.search(
+    /(?:^|\n|\f)[ \t]*(?:(?:\*?[\dA-Z]+(?:\.[\dA-Z]+)*\.?[ \t]+)?(?:record of (?:permanent )?revisions?|record of amendments?|list of effective (?:pages|sections)|(?:master\s+)?table of contents))\b/i,
+  )
+  const head = frontTable > 0 ? rawHead.slice(0, frontTable) : rawHead
+  const coverRe =
+    /(?:^|[\s(])(Revision|Rev\.?|Amendment|Reissue)[ \t]*(?:No\.?|#|:|-)?[ \t]*(\d{1,3})\b(?!\s*[-–]\s*(?:\d|Present))/gi
+  let coverHit: { number: number; date: string | null; label: string } | null = null
+  for (const match of head.matchAll(coverRe)) {
+    const word = match[1]
+    const n = Number(match[2])
+    if (n > 200) continue
+    const idx = match.index ?? 0
+    const after = head.slice(idx + match[0].length, idx + match[0].length + 120)
+    const before = head.slice(Math.max(0, idx - 120), idx)
+    const date = after.match(ANY_DATE_RE)?.[0] ?? before.match(ANY_DATE_RE)?.[0] ?? null
+    coverHit = { number: n, date, label: revLabelFor(word, n) }
+    break
   }
-  if (counts.size === 0) {
-    const ror = text.match(/Revision\s+(\d+)\s+(\d{2}-[A-Za-z]{3}-\d{4})/)
-    if (!ror) return { number: null, date: null, label: null }
-  }
-  let best = 0
-  let bestN = 0
-  for (const [n, c] of counts) {
-    if (c > best || (c === best && n > bestN)) {
-      best = c
+
+  // 2. Scan LEP / LES / ROR / Nimbl footers and take the highest dated revision number (current issue).
+  const lepSlice = findLepBlob(text)
+  const lesRorSlice = lepSlice ? '' : findLesOrRorBlob(text)
+  const scanText = lepSlice || lesRorSlice || text.slice(0, 20000)
+  let bestN = -1
+  let bestDate: string | null = null
+  let bestWord = 'Revision'
+  const record = (n: number, word: string, date: string | null) => {
+    if (n < 0 || n > 200) return
+    if (n > bestN || (n === bestN && !bestDate && date)) {
       bestN = n
+      bestWord = word
+      bestDate = date
     }
   }
-  if (!bestN) return { number: null, date: null, label: null }
-  const date = dateFor.get(bestN) ?? null
-  return { number: bestN, date, label: `Revision ${bestN}` }
+
+  // Nimbl footer pattern anywhere in text (preserves exact fixture dates).
+  const nimblRe = /Revision\s+(\d{1,3})\s+(\d{2}-[A-Za-z]{3}-\d{4})/g
+  for (const match of text.matchAll(nimblRe)) {
+    record(Number(match[1]), 'Revision', match[2])
+  }
+
+  // LEP / LES / ROR rows: `Rev 21  15-May-2024`, `R-36  06 OCT 2023`, `Amendment No. 20  25-Mar-2024`, `Rev-0  02/15/24`.
+  // Require a date immediately after `R-<n>` (or on the same line for full words) so page slots like `R-130`
+  // or stray prose mentions ("Revision 3 of AC ...") are never mistaken for the manual's current revision.
+  const rowRevRe = new RegExp(
+    String.raw`\b(Revision|Rev\.?|Amendment(?:\s+No\.?)?|Reissue|R-)[ \t]*[:#-]?[ \t]*(\d{1,3})\b(?:[ \t]+(${ANY_DATE_RE.source}))?`,
+    'gi',
+  )
+  for (const match of scanText.matchAll(rowRevRe)) {
+    const word = match[1]
+    const n = Number(match[2])
+    let date: string | null = match[3] ?? null
+    if (!date) {
+      // Bare `R-N` without an immediate following date could be a Section R page slot (`R-130  R-36  06 OCT 2023`).
+      if (/^r-$/i.test(word)) continue
+      const idx = match.index ?? 0
+      const lineRest = scanText.slice(idx + match[0].length, idx + match[0].length + 50).split(/\r?\n/)[0] ?? ''
+      date = lineRest.match(ANY_DATE_RE)?.[0] ?? null
+    }
+    if (!date) continue
+    record(n, word, date)
+  }
+
+  // Explicit cover declaration wins (including Revision 0) when present.
+  if (coverHit) {
+    return {
+      number: coverHit.number,
+      date: coverHit.date ?? (bestN === coverHit.number ? bestDate : null),
+      label: coverHit.label,
+    }
+  }
+  if (bestN >= 0) {
+    return { number: bestN, date: bestDate, label: revLabelFor(bestWord, bestN) }
+  }
+  return { number: null, date: null, label: null }
+}
+
+function findLesOrRorBlob(text: string): string {
+  const re =
+    /(?:^|\n|\f)[ \t]*(?:(?:\*?[\dA-Z]+(?:\.[\dA-Z]+)*\.?[ \t]+)?(?:list of effective sections|record of (?:permanent )?revisions?|record of amendments?))\b/gi
+  for (const match of text.matchAll(re)) {
+    const idx = match.index ?? 0
+    const lineEnd = text.indexOf('\n', idx + 1)
+    const line = text.slice(idx, lineEnd === -1 ? text.length : lineEnd)
+    if (/\.{3,}|(?:\.\s){3,}/.test(line)) continue
+    let blob = text.slice(idx, idx + 20000)
+    const stop = blob.slice(200).search(/\f[ \t]*(?:(?:master\s+)?table of contents|contents|(?:section|chapter)\s+1\b)/i)
+    if (stop >= 0) blob = blob.slice(0, stop + 200)
+    return blob
+  }
+  return ''
+}
+
+function findLepBlob(text: string): string {
+  const re = /list of effective pages/gi
+  let fallback = -1
+  let chosen = -1
+  for (const match of text.matchAll(re)) {
+    const idx = match.index ?? 0
+    const lineStart = text.lastIndexOf('\n', idx) + 1
+    const lineEnd = text.indexOf('\n', idx)
+    const line = text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd)
+    // Skip TOC entries like `List of Effective Pages ......... iii` or `List of Effective Pages (LOEP)   LOEP-I`
+    if (/\.{3,}|(?:\.\s){3,}/.test(line)) continue
+    if (/(?:list of effective pages(?:\s*\([^)]*\))?)\s{2,}(?:[A-Z]+-)?(?:[ivxlc]+|\d+(?:-\d+)?)\s*$/i.test(line.trim())) {
+      continue
+    }
+    if (fallback === -1) fallback = idx
+    const ahead = text.slice(idx, idx + 800)
+    if (/\b(?:page(?:\s+no\.?|\s*#)?|rev(?:ision|\.)?(?:\s+no\.?)?|amendment|status|effective\s+date)\b/i.test(ahead)) {
+      chosen = idx
+      break
+    }
+  }
+  const start = chosen >= 0 ? chosen : fallback
+  if (start === -1) return ''
+  let blob = text.slice(start, start + 65000)
+  // Stop at the first subsequent page break that starts the TOC or body rather than continuing the LEP.
+  const stopRe = /\f[ \t]*(?:(?:\*?[\dA-Z]+(?:\.[\dA-Z]+)*\.?[ \t]+)?(?:(?:master\s+)?table of contents|contents|source of training)|(?:section|chapter)\s+1\b)/gi
+  for (const match of blob.slice(400).matchAll(stopRe)) {
+    const pos = (match.index ?? 0) + 400
+    const preview = blob.slice(pos, pos + 400)
+    // Do not stop if the page still looks like an LEP continuation (e.g. `LIST OF EFFECTIVE PAGES` header or `TOC-1  R-36`).
+    if (/list of effective pages/i.test(preview) || /\bTOC-1[ \t]+(?:Rev|R-)/i.test(preview)) continue
+    blob = blob.slice(0, pos)
+    break
+  }
+  return blob
 }
 
 function extractLepSlots(text: string): string[] {
-  const start = text.search(/list of effective pages/i)
-  if (start === -1) return []
-  let blob = text.slice(start, start + 30000)
-  const stop = blob.slice(400).search(/\n\s*(table of contents|source of training)/i)
-  if (stop >= 0) blob = blob.slice(0, stop + 400)
-  const re =
-    /\b([ivx]{1,8}|\d{1,2}-\d{1,2}|[A-Z]-\d{1,2})\s+Revision\s+\d+\s+\d{2}-[A-Za-z]{3}-\d{4}\b/gi
+  const blob = findLepBlob(text)
+  if (!blob) return []
   const slots: string[] = []
   const seen = new Set<string>()
-  for (const match of blob.matchAll(re)) {
-    const raw = match[1]
+  const add = (raw: string) => {
     const slot = normalizeSlot(raw)
-    if (!slot || seen.has(slot)) continue
+    if (!slot || seen.has(slot)) return
     seen.add(slot)
     slots.push(slot)
   }
+
+  // Pattern 1: `<slot>  (Revision|Rev|Rev-|R-|Amendment No.|Original) ...`
+  const slotPat = String.raw`(?:[A-Z]{1,4}(?:-[A-Z])?-\d{1,3}|\d{1,2}-(?:[ivx]{1,5}|\d{1,3})|[ivxlc]{1,7})`
+  const rowRe = new RegExp(
+    String.raw`(?:^|[\s|])(${slotPat})[ \t]+(?:(?:Revision|Rev[.\-]?|Amendment(?:\s+No\.?)?|R-?)[ \t]*(?:\d{1,3}|Original|Orig\.?)|Original)\b`,
+    'gim',
+  )
+  for (const match of blob.matchAll(rowRe)) add(match[1])
+
+  // Pattern 1b: `<slot>  <date>  <rev/change>` (date column before revision, e.g. `0-1  11/02/22  50 - Revision`)
+  const dateSlotRe = new RegExp(
+    String.raw`(?:^|[\s|])(${slotPat})[ \t]+(?:${ANY_DATE_RE.source})[ \t]+(?:(?:\d{1,3}[ \t]*[-–][ \t]*)?(?:Revision|Rev[.\-]?|Amendment|Original|Orig\.?)|\d{1,3})\b`,
+    'gim',
+  )
+  for (const match of blob.matchAll(dateSlotRe)) add(match[1])
+
+  // Pattern 2: tabular `Chapter  Page  Revision  Date` (e.g. `0   1   47   2023-06-16`)
+  if (slots.length < 5 && /\bchapter\b[^\n]*\bpage\b/i.test(blob.slice(0, 800))) {
+    const chPgRe =
+      /(?:^|\s{2,})(\d{1,2})[ \t]+(\d{1,3})[ \t]+(?:\d{1,3}|Original)[ \t]+(?:\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{2,4}|\d{1,2}-[A-Za-z]{3}-\d{2,4})/gim
+    for (const match of blob.matchAll(chPgRe)) add(`${match[1]}-${match[2]}`)
+  }
+
+  // Pattern 2b: range-style LEP rows (`1-1 to 1-6  43  1/30/2024` or `Chapter 1: page 1 - 10  Amendment: 39`)
+  if (slots.length < 5) {
+    const rangeSlotRe =
+      /(\d{1,2})-(\d{1,3})[ \t]+(?:to|[-–])[ \t]+(\d{1,2})-(\d{1,3})[ \t]+(?:\d{1,3}|Rev[.-]?\s*\d{1,3}|Original)/gim
+    for (const match of blob.matchAll(rangeSlotRe)) {
+      const ch = match[1]
+      if (ch !== match[3]) continue
+      const from = Number(match[2])
+      const to = Number(match[4])
+      if (from >= 1 && to >= from && to - from <= 200) {
+        for (let p = from; p <= to; p += 1) add(`${ch}-${p}`)
+      }
+    }
+    const chRangeRe =
+      /\bChapter[ \t]+(\d{1,2}):[ \t]*pages?[ \t]+(\d{1,3})(?:[ \t]*[-–][ \t]*(\d{1,3}))?[ \t]+(?:Amendment|Revision|Rev)/gim
+    for (const match of blob.matchAll(chRangeRe)) {
+      const ch = match[1]
+      const from = Number(match[2])
+      const to = match[3] ? Number(match[3]) : from
+      if (from >= 1 && to >= from && to - from <= 200) {
+        for (let p = from; p <= to; p += 1) add(`${ch}-${p}`)
+      }
+    }
+  }
+
+  // Pattern 3: bare numeric `Page  Rev  Date` inside LEP (`1   38   11/01/21`) when no prefixed slots matched.
+  if (slots.length === 0) {
+    const bareRe =
+      /(?:^|\s{2,})(\d{1,3})[ \t]+\d{1,3}[ \t]+(?:\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}-[A-Za-z]{3}-\d{2,4})/gm
+    for (const match of blob.matchAll(bareRe)) {
+      const n = Number(match[1])
+      if (n >= 1 && n <= 999 && !seen.has(String(n))) {
+        seen.add(String(n))
+        slots.push(String(n))
+      }
+    }
+  }
+
   return slots
 }
 
+function findTocBlob(text: string): string {
+  const headingRe =
+    /(?:^|\n|\f)[ \t]*(?:(?:\*?[\dA-Z]+(?:\.[\dA-Z]+)*\.?[ \t]+)?\*?(?:Master\s+)?Table\s+of\s+Contents|CONTENTS)\b/gi
+  for (const match of text.matchAll(headingRe)) {
+    const idx = match.index ?? 0
+    const lineEnd = text.indexOf('\n', idx + 1)
+    const line = text.slice(idx, lineEnd === -1 ? text.length : lineEnd).trim()
+    // Skip TOC entry lines (`Table of Contents .......... iii`) and LEP section headers (`TABLE OF CONTENTS (TOC)`)
+    if (/\.{3,}|(?:\.\s){3,}/.test(line)) continue
+    const ahead = text.slice(idx, idx + 400)
+    if (/\bTOC-1[ \t]+(?:Rev|R-)/i.test(ahead)) continue
+    let blob = text.slice(idx, idx + 45000)
+    const body = blob.search(/\f[^\f]{0,200}(?:Section|Chapter)\s+1[:.\s]\s*(?!.*(?:\.{3}|\.\s\.))/)
+    if (body > 200) blob = blob.slice(0, body)
+    return blob
+  }
+  return ''
+}
+
 function extractSections(text: string): IngestSection[] {
-  const tocAt = text.search(/table of contents/i)
-  if (tocAt === -1) return extractSectionsLoose(text)
-  let blob = text.slice(tocAt)
-  const body = blob.search(/\f[^\f]{0,200}Section\s+1:\s+(?!.*\.{3})/)
-  if (body > 200) blob = blob.slice(0, body)
+  const blob = findTocBlob(text)
+  if (!blob) return extractSectionsLoose(text)
   const lines = joinWrapped(
     blob
       .split(/\r?\n/)
-      .flatMap((line) => splitTocRun(line.replace(/[^\S\t]+/g, ' ').replace(/ ?\t[\t ]*/g, '\t').trim())),
+      .flatMap((line) =>
+        splitTocRun(
+          line
+            .replace(/(?:\.\s){2,}\.?/g, '...')
+            .replace(/[^\S\t]+/g, ' ')
+            .replace(/ ?\t[\t ]*/g, '\t')
+            .trim(),
+        ),
+      ),
   )
   const sections: IngestSection[] = []
   const seen = new Set<string>()
-  for (const line of lines) {
+  const addSection = (key: string, entry: IngestSection) => {
+    if (seen.has(key)) return
+    seen.add(key)
+    sections.push(entry)
+  }
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
     const front = line.match(
-      /^(Record of Revision|List of Effective Pages|Table of Contents|Source of Training Document|Contract Training Partner.{0,80}?)\s*(?:\.{2,}|\t+)\s*([ivx]+)\s*$/i,
+      /^\*?(Record of (?:Permanent )?Revisions?|Record of Amendments?(?:\s+and\s+List\s+of\s+Revisions)?|List of Effective Pages(?:\s*\([^)]*\))?|List of Effective Sections|Table of Contents|Source of Training Document|Contract Training Partner.{0,80}?)\s*(?:\.{2,}|\t+)\s*([A-Za-z]+-[ivx]+|[ivx]+|\d+-\d+)\s*$/i,
     )
     if (front) {
       const title = front[1].replace(/\.{2,}.*$/, '').trim()
-      const key = `front:${title}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      sections.push({ kind: 'front', number: null, title, start: front[2].toLowerCase() })
+      addSection(`front:${title.toLowerCase()}`, {
+        kind: 'front',
+        number: null,
+        title,
+        start: front[2].toLowerCase(),
+      })
       continue
     }
-    const section = line.match(/^Section\s+(\d+):\s+(.+?)\s*(?:\.{2,}|\t+)\s*(\d+-\d+)\s*$/i)
+    const section = line.match(
+      /^(?:Section|Chapter)\s*(\d{1,2})\s*[:.\-–—]?\s+(.+?)\s*(?:\.{2,}|\t+)\s*(\d{1,2}-(?:\d{1,3}|[ivx]+)|\d{1,4})\s*$/i,
+    )
     if (section) {
-      const key = `section:${section[1]}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      sections.push({
+      addSection(`section:${section[1]}`, {
         kind: 'section',
         number: section[1],
-        title: section[2].trim(),
+        title: section[2].replace(/\.{2,}.*$/, '').trim(),
         start: section[3],
       })
       continue
     }
     const lettered = line.match(
-      /^(?:Section|SECTION)\s+([A-Z](?:\s+(?:THRU|thru|THROUGH|through)\s+[A-Z])?)(?![A-Za-z0-9]):?\s*(.*?)\s*(?:\.{2,}|\t+)\s*([A-Z]{1,2}(?:-[A-Z])?-\d+)\s*$/,
+      /^(?:Section|SECTION)\s+([A-Z](?:\s+(?:THRU|thru|THROUGH|through)\s+[A-Z])?)(?![A-Za-z0-9])\s*[:.\-–—]?\s*(.*?)\s*(?:\.{2,}|\t+)\s*([A-Z]{1,3}(?:-[A-Z])?-\d{1,3})\s*$/,
     )
     if (lettered) {
       const number = lettered[1].split(/\s+(?:THRU|THROUGH)\s+/i).join('-').toUpperCase()
-      const key = `section:${number}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      sections.push({ kind: 'section', number, title: lettered[2].replace(/^[:\s]+/, '').trim(), start: lettered[3] })
+      addSection(`section:${number}`, {
+        kind: 'section',
+        number,
+        title: lettered[2].replace(/^[:.\s]+/, '').replace(/\.{2,}.*$/, '').trim(),
+        start: lettered[3],
+      })
       continue
     }
-    const appendix = line.match(/^Appendix\s+([A-Z])(?![A-Za-z0-9]):?\s*(.*?)\s*(?:\.{2,}|\t+)\s*([A-Z]{1,2}-\d+)\s*$/i)
+    const appendix = line.match(
+      /^Appendix\s+([A-Z]|\d{1,2})(?![A-Za-z0-9])\s*[:.\-–—]?\s*(.*?)\s*(?:\.{2,}|\t+)\s*([A-Z0-9]{1,3}(?:-[A-Z])?-\d{1,3}|\d{1,4})\s*$/i,
+    )
     if (appendix) {
-      const key = `appendix:${appendix[1]}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      sections.push({
+      addSection(`appendix:${appendix[1].toUpperCase()}`, {
         kind: 'appendix',
-        number: appendix[1],
-        title: appendix[2].trim(),
+        number: appendix[1].toUpperCase(),
+        title: appendix[2].replace(/\.{2,}.*$/, '').trim(),
         start: appendix[3],
       })
+      continue
+    }
+    // Space-aligned `Chapter N: Title` / `Section N. Title` / `SectionN. Title` headers inside TOC (no trailing page number).
+    const chapterHead = line.match(
+      /^(?:Chapter|Section)\s*(\d{1,2})\s*[:.\-–—]\s+([A-Za-z][A-Za-z0-9 &,/()'’\-–—]{2,80}?)(?:\s+Page)?$/i,
+    )
+    if (chapterHead) {
+      addSection(`section:${chapterHead[1]}`, {
+        kind: 'section',
+        number: chapterHead[1],
+        title: chapterHead[2].trim(),
+        start: `${chapterHead[1]}-1`,
+      })
+      continue
+    }
+    // Standalone ALL-CAPS numbered chapter heading inside TOC followed by `<N>-<page>` entries (e.g. `1. OPERATIONAL CONTROL SYSTEM`).
+    const standaloneHead = line.match(/^(\d{1,2})\.\s+([A-Z][A-Z0-9 &,/()'’\-–—]{2,70})$/)
+    if (standaloneHead && !line.includes('...')) {
+      const num = Number(standaloneHead[1])
+      const next = lines[i + 1] ?? ''
+      if (num <= 35 && new RegExp(`\\b${num}-(?:\\d+|[ivx]+)\\s*$`, 'i').test(next)) {
+        addSection(`section:${num}`, {
+          kind: 'section',
+          number: String(num),
+          title: standaloneHead[2].trim(),
+          start: `${num}-1`,
+        })
+        continue
+      }
+    }
+    // Bare top-level numbered chapter in TOC: `1  Company Organization ... 1-1` or `1. INTRODUCTION ... 1-1`
+    const bare = line.match(
+      /^(\d{1,2})\.?\s+([A-Z][A-Za-z0-9 &,/()'’\-–—]{2,70}?)\s*(?:\.{2,}|\t+)\s*(\d{1,2}-(?:\d{1,3}|[ivx]+)|\d{1,4})\s*$/,
+    )
+    if (bare) {
+      const num = Number(bare[1])
+      const title = bare[2].replace(/\.{2,}.*$/, '').trim()
+      const start = bare[3]
+      const startPrefix = start.includes('-') ? Number(start.split('-')[0]) : null
+      // When pages are chapter-prefixed (`1-1`), require the chapter number to match the page prefix so subsection `2. ... 1-1` isn't mistaken for Chapter 2.
+      if (num <= 30 && !/^\d/.test(title) && (startPrefix === null || startPrefix === num)) {
+        addSection(`section:${num}`, {
+          kind: 'section',
+          number: String(num),
+          title,
+          start,
+        })
+      }
     }
   }
-  return sections.length ? sections : extractSectionsLoose(text)
+  const hasBody = sections.some((s) => s.kind !== 'front')
+  if (hasBody) return sections
+  const loose = extractSectionsLoose(text)
+  return loose.length ? [...sections, ...loose] : sections
 }
 
 function extractSectionsLoose(text: string): IngestSection[] {
   const sections: IngestSection[] = []
   const seen = new Set<string>()
-  for (const match of text.matchAll(/Section\s+(\d+):\s+([^\n]+)/gi)) {
-    const number = match[1]
-    if (seen.has(number)) continue
-    seen.add(number)
-    const title = match[2].replace(/\.{2,}.*$/, '').replace(/\s+\d+-\d+\s*$/, '').trim()
-    if (!title) continue
-    sections.push({ kind: 'section', number, title, start: `${number}-1` })
-  }
-  for (const match of text.matchAll(/Appendix\s+([A-Z]):\s+([^\n]+)/gi)) {
-    const number = match[1]
-    const key = `A:${number}`
-    if (seen.has(key)) continue
+  const add = (key: string, entry: IngestSection) => {
+    if (seen.has(key)) return
     seen.add(key)
-    const title = match[2].replace(/\.{2,}.*$/, '').replace(/\s+[A-Z]-\d+\s*$/, '').trim()
-    if (!title) continue
-    sections.push({ kind: 'appendix', number, title, start: `${number}-1` })
+    sections.push(entry)
+  }
+
+  for (const match of text.matchAll(/(?:^|\n)[ \t]*(?:Section|Chapter)\s+(\d{1,2})\s*[:.\-–—]\s+([^\n]+)/gi)) {
+    const number = match[1]
+    if (Number(number) > 35) continue
+    const title = match[2]
+      .replace(/(?:\.\s){2,}.*$/, '')
+      .replace(/\.{2,}.*$/, '')
+      .replace(/\s{2,}.*$/, '')
+      .replace(/\s+\d+-\d+\s*$/, '')
+      .trim()
+    if (!title || title.length > 90 || /^page\b/i.test(title)) continue
+    add(`section:${number}`, { kind: 'section', number, title, start: `${number}-1` })
+  }
+  for (const match of text.matchAll(/(?:^|\n)[ \t]*(?:SECTION|Section)\s+([A-Z])(?![A-Za-z0-9])(?:[ \t]*[:.\-–—][ \t]*([^\n]+))?(?:\s{2,}|$)/g)) {
+    const number = match[1].toUpperCase()
+    const rawTitle = (match[2] ?? '').replace(/\.{2,}.*$/, '').replace(/\s{2,}.*$/, '').trim()
+    const title = rawTitle && rawTitle.length <= 90 ? rawTitle : `Section ${number}`
+    add(`section:${number}`, { kind: 'section', number, title, start: `${number}-1` })
+  }
+  for (const match of text.matchAll(/(?:^|\n)[ \t]*Appendix\s+([A-Z]|\d{1,2})(?![A-Za-z0-9])\s*[:.\-–—]\s+([^\n]+)/gi)) {
+    const number = match[1].toUpperCase()
+    const title = match[2]
+      .replace(/(?:\.\s){2,}.*$/, '')
+      .replace(/\.{2,}.*$/, '')
+      .replace(/\s{2,}.*$/, '')
+      .replace(/\s+[A-Z0-9]+-\d+\s*$/, '')
+      .trim()
+    if (!title || title.length > 90) continue
+    add(`appendix:${number}`, { kind: 'appendix', number, title, start: `${number}-1` })
   }
   return sections
 }
@@ -1118,12 +1420,12 @@ function buildRegions(slots: string[], surface: ControlSurface): PaginationRegio
   if (surface === 'rev-only') return [{ name: 'book', scheme: 'none' }]
   if (surface === 'les') return [{ name: 'body', scheme: 'none' }]
   const roman = slots.filter((s) => VALID_ROMAN.has(s))
-  const chapter = slots.filter((s) => /^\d+-\d+$/.test(s))
-  const letter = slots.filter((s) => /^[A-Z]-\d+$/.test(s))
+  const chapter = slots.filter((s) => /^\d+-(?:\d+|[ivx]+)$/i.test(s))
+  const letter = slots.filter((s) => /^[A-Z]{1,4}(?:-[A-Z])?-\d+$/i.test(s))
   const regions: PaginationRegion[] = [{ name: 'cover', scheme: 'letter-cover' }]
   if (roman.length) regions.push({ name: 'front-matter', scheme: 'roman-front', slots: roman })
   if (chapter.length) regions.push({ name: 'body', scheme: 'chapter-page' })
-  if (letter.length) regions.push({ name: 'appendix', scheme: 'section-page' })
+  if (letter.length) regions.push({ name: chapter.length ? 'appendix' : 'body', scheme: 'section-page' })
   if (regions.length === 1 && slots.length) regions.push({ name: 'body', scheme: 'running' })
   return regions
 }
@@ -1131,12 +1433,17 @@ function buildRegions(slots: string[], surface: ControlSurface): PaginationRegio
 function normalizeSlot(raw: string): string | null {
   const token = raw.toLowerCase()
   if (VALID_ROMAN.has(token)) return token
-  if (/^\d{1,2}-\d{1,2}$/.test(raw)) {
+  if (/^\d{1,2}-\d{1,3}$/.test(raw)) {
     const [a, b] = raw.split('-').map(Number)
-    if (a >= 1 && a <= 40 && b >= 1 && b <= 80) return raw
+    if (a >= 0 && a <= 40 && b >= 1 && b <= 200) return raw
     return null
   }
-  if (/^[A-Z]-\d{1,2}$/.test(raw)) return raw
+  if (/^\d{1,2}-[ivx]{1,5}$/i.test(raw)) {
+    const [a, r] = raw.split('-')
+    if (Number(a) >= 0 && Number(a) <= 40 && VALID_ROMAN.has(r.toLowerCase())) return `${a}-${r.toLowerCase()}`
+    return null
+  }
+  if (/^[A-Z]{1,4}(?:-[A-Z])?-\d{1,3}$/.test(raw)) return raw
   return null
 }
 
@@ -1149,7 +1456,7 @@ function splitTocRun(line: string): string[] {
 
 function joinWrapped(lines: string[]): string[] {
   const out: string[] = []
-  const tocEntry = /^(Section|Appendix|\d+\.\d|Record of|List of|Table of|Source of|Contract )/i
+  const tocEntry = /^(Section|Chapter|Appendix|\d+\.\d|\d+\.\s|Record of|List of|Table of|Source of|Contract )/i
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]
     if (!line) continue
@@ -1167,7 +1474,8 @@ function joinWrapped(lines: string[]): string[] {
 }
 
 function hasHeading(text: string, title: string): boolean {
-  const re = new RegExp(`(^|\\n)\\s*${title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(`(^|\\n|\\f)[ \\t]*(?:\\*?[\\dA-Z]+(?:\\.[\\dA-Z]+)*\\.?[ \\t]+)?\\*?${escaped}\\b`, 'i')
   return re.test(text)
 }
 
@@ -1574,11 +1882,30 @@ function abbrevFrom(title: string): string {
 
 function isoFromRevDate(raw: string | null): string | null {
   if (!raw) return null
-  const match = raw.match(/^(\d{2})-([A-Za-z]{3})-(\d{4})$/)
-  if (!match) return null
-  const month = MONTHS[match[2].toLowerCase()]
-  if (!month) return null
-  return `${match[3]}-${month}-${match[1]}`
+  const text = raw.trim()
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text
+  const dmyDash = text.match(/^(\d{1,2})-([A-Za-z]{3})[A-Za-z]*-(\d{2,4})$/)
+  if (dmyDash) {
+    const month = MONTHS[dmyDash[2].toLowerCase()]
+    const year = dmyDash[3].length === 2 ? `20${dmyDash[3]}` : dmyDash[3]
+    if (month) return `${year}-${month}-${dmyDash[1].padStart(2, '0')}`
+  }
+  const dmySpace = text.match(/^(\d{1,2})\s+([A-Za-z]{3})[A-Za-z]*\s+(\d{4})$/)
+  if (dmySpace) {
+    const month = MONTHS[dmySpace[2].toLowerCase()]
+    if (month) return `${dmySpace[3]}-${month}-${dmySpace[1].padStart(2, '0')}`
+  }
+  const mdyWords = text.match(/^([A-Za-z]{3})[A-Za-z]*\s+(\d{1,2}),?\s+(\d{4})$/)
+  if (mdyWords) {
+    const month = MONTHS[mdyWords[1].toLowerCase()]
+    if (month) return `${mdyWords[3]}-${month}-${mdyWords[2].padStart(2, '0')}`
+  }
+  const mdySlash = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/)
+  if (mdySlash) {
+    const year = mdySlash[3].length === 2 ? `20${mdySlash[3]}` : mdySlash[3]
+    return `${year}-${mdySlash[1].padStart(2, '0')}-${mdySlash[2].padStart(2, '0')}`
+  }
+  return null
 }
 
 function scrub(value: string): string {
