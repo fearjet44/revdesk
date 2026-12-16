@@ -253,6 +253,20 @@ ${sections}
   return { html, watermark }
 }
 
+export function chromePdfArgs(pdfPath: string, targetUrl: string, mermaid: boolean): string[] {
+  const noSandbox = process.env.REVDESK_CHROME_NO_SANDBOX === '1'
+  return [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-first-run',
+    '--no-pdf-header-footer',
+    ...(noSandbox ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+    ...(mermaid ? ['--virtual-time-budget=20000'] : []),
+    `--print-to-pdf=${pdfPath}`,
+    targetUrl,
+  ]
+}
+
 export async function htmlToPdf(html: string): Promise<Buffer> {
   const dir = mkdtempSync(path.join(tmpdir(), 'revdesk-pdf-'))
   const htmlPath = path.join(dir, 'manual.html')
@@ -265,19 +279,11 @@ export async function htmlToPdf(html: string): Promise<Buffer> {
     const target = mermaid ? await servePrintDir(dir) : { url: htmlPath, close: async () => {} }
     close = target.close
     try {
-      await execFileAsync(
-        toolPath('chrome'),
-        [
-          '--headless=new',
-          '--disable-gpu',
-          '--no-first-run',
-          '--no-pdf-header-footer',
-          ...(mermaid ? ['--virtual-time-budget=20000'] : []),
-          `--print-to-pdf=${pdfPath}`,
-          target.url,
-        ],
-        { timeout: mermaid ? 90_000 : 60_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
-      )
+      await execFileAsync(toolPath('chrome'), chromePdfArgs(pdfPath, target.url, mermaid), {
+        timeout: mermaid ? 90_000 : 60_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      })
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       if (!existsSync(pdfPath)) {

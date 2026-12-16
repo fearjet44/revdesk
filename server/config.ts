@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parse as parseYaml } from 'yaml'
@@ -15,9 +15,44 @@ export type LibraryInfo = {
   remote: string
   bound: boolean
   solo: boolean
+  hosted: boolean
+  demo: boolean
   library_root: string
   config_path: string
   cloned: boolean
+}
+
+const BOOTSTRAP_GIT_YAML = `enabled: true
+discover_parent: false
+change_branch: "change/{change_id}"
+full_tag: "issued/{abbrev}/{revision}"
+tr_tag: "issued/{abbrev}/{parent_revision}-TR/{seq}"
+annotated: true
+update_ref_on_full_issue: ""
+push_on_launch: false
+author_name: "Revdesk"
+author_email: "revdesk@local"
+issue_id: "{abbrev}-{revision}"
+`
+
+const BOOTSTRAP_GITATTRIBUTES = `* text=auto eol=lf
+*.pdf  binary
+*.png  binary
+*.jpg  binary
+*.gif  binary
+*.webp binary
+*.ico  binary
+*.icns binary
+*.eml  -text
+control/instruments/** -text
+control/correspondence/** -text
+`
+
+function runtimeFlags(): { hosted: boolean; demo: boolean } {
+  return {
+    hosted: process.env.REVDESK_HOSTED === '1',
+    demo: process.env.REVDESK_DEMO_MODE === '1',
+  }
 }
 
 const EMPTY: DeskConfig = { remote: '' }
@@ -82,6 +117,7 @@ export function resolveLibraryRoot(appRoot: string): string {
 
 export function libraryInfo(appRoot: string): LibraryInfo {
   const cfg = loadDeskConfig(appRoot)
+  const flags = runtimeFlags()
   const user = userConfigPath()
   const config_path = existsSync(user) ? user : sampleConfigPath(appRoot)
   if (process.env.REVDESK_DATA?.trim()) {
@@ -90,6 +126,7 @@ export function libraryInfo(appRoot: string): LibraryInfo {
       remote: cfg.remote,
       bound: Boolean(cfg.remote),
       solo: false,
+      ...flags,
       library_root,
       config_path,
       cloned: existsSync(path.join(library_root, '.git')),
@@ -100,6 +137,7 @@ export function libraryInfo(appRoot: string): LibraryInfo {
       remote: '',
       bound: false,
       solo: true,
+      ...flags,
       library_root: path.join(appRoot, 'data'),
       config_path,
       cloned: false,
@@ -110,6 +148,7 @@ export function libraryInfo(appRoot: string): LibraryInfo {
     remote: cfg.remote,
     bound: true,
     solo: false,
+    ...flags,
     library_root: dest,
     config_path,
     cloned: existsSync(path.join(dest, '.git')),
@@ -118,12 +157,14 @@ export function libraryInfo(appRoot: string): LibraryInfo {
 
 export function bindRemote(remote: string): LibraryInfo {
   const url = remote.trim()
+  const flags = runtimeFlags()
   const file = saveDeskConfig({ remote: url })
   if (!url) {
     return {
       remote: '',
       bound: false,
       solo: true,
+      ...flags,
       library_root: '',
       config_path: file,
       cloned: false,
@@ -134,10 +175,63 @@ export function bindRemote(remote: string): LibraryInfo {
     remote: url,
     bound: true,
     solo: false,
+    ...flags,
     library_root,
     config_path: file,
     cloned: true,
   }
+}
+
+/**
+ * Initialize an empty library directory (e.g. a freshly mounted hosted persistent volume).
+ * Idempotent: returns early when `manuals/` already exists. When `demoSource` is provided,
+ * copies the public practice books so a demo workspace starts populated.
+ */
+export function bootstrapLibrary(
+  dataRoot: string,
+  opts: { demoSource?: string } = {},
+): { initialized: boolean; seeded_demo: boolean } {
+  const root = path.resolve(dataRoot)
+  if (existsSync(path.join(root, 'manuals'))) {
+    return { initialized: false, seeded_demo: false }
+  }
+  mkdirSync(root, { recursive: true })
+  let seeded_demo = false
+  if (opts.demoSource && existsSync(path.join(opts.demoSource, 'manuals'))) {
+    for (const sub of ['manuals', 'control', 'artifacts', '.revdesk']) {
+      const src = path.join(opts.demoSource, sub)
+      if (existsSync(src)) cpSync(src, path.join(root, sub), { recursive: true })
+    }
+    seeded_demo = true
+  }
+  for (const sub of ['manuals', 'control', 'artifacts', '.revdesk']) {
+    mkdirSync(path.join(root, sub), { recursive: true })
+  }
+  if (!existsSync(path.join(root, '.revdesk', 'git.yaml'))) {
+    writeFileSync(path.join(root, '.revdesk', 'git.yaml'), BOOTSTRAP_GIT_YAML)
+  }
+  if (!existsSync(path.join(root, '.gitattributes'))) {
+    writeFileSync(path.join(root, '.gitattributes'), BOOTSTRAP_GITATTRIBUTES)
+  }
+  if (!existsSync(path.join(root, '.git'))) {
+    const git = toolPath('git')
+    const env = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_AUTHOR_NAME: 'Revdesk',
+      GIT_AUTHOR_EMAIL: 'revdesk@local',
+      GIT_COMMITTER_NAME: 'Revdesk',
+      GIT_COMMITTER_EMAIL: 'revdesk@local',
+    }
+    const run = (args: string[]) =>
+      spawnSync(git, args, { cwd: root, encoding: 'utf8', windowsHide: true, env })
+    const init = run(['init', '-b', 'main'])
+    if (init.status === 0) {
+      run(['add', '-A'])
+      run(['commit', '-m', seeded_demo ? 'Seed demo practice library' : 'Initialize library'])
+    }
+  }
+  return { initialized: true, seeded_demo }
 }
 
 export function ensureClone(remote: string): string {

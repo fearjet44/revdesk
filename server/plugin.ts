@@ -545,6 +545,8 @@ function publicLibrary(info: ReturnType<typeof libraryInfo>) {
     remote: info.remote,
     bound: info.bound,
     solo: info.solo,
+    hosted: info.hosted,
+    demo: info.demo,
     library_root: info.library_root,
     cloned: info.cloned,
   }

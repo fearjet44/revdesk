@@ -1,7 +1,7 @@
 {
   "name": "revdesk",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "license": "Apache-2.0",
   "type": "module",
   "bin": {
@@ -28,6 +28,7 @@
     "test:review": "bash scripts/review-comments-check.sh",
     "test:desk": "node --test scripts/desk-deploy.test.mjs",
     "test:qs": "node --experimental-strip-types scripts/qs-check.ts",
+    "test:runtime": "node --experimental-strip-types scripts/hosted-runtime-check.ts",
     "test:instrument": "node --experimental-strip-types scripts/instrument-bytes-check.ts"
   },
   "dependencies": {

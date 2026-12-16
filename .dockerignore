@@ -1,0 +1,11 @@
+.git
+.gitignore
+.worktrees
+corpus
+node_modules
+dist
+dist-server
+quickshell
+docs
+*.log
+.DS_Store

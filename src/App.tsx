@@ -93,7 +93,13 @@ function DeskApp() {
             Config
           </NavLink>
           <div className="mast-meta">
-            {library?.bound ? 'BOUND LIBRARY · NO AUTH' : 'LOCAL LIBRARY · NO AUTH · FILE-BACKED'}
+            {library?.demo
+              ? 'DEMO WORKSPACE · PRACTICE BOOKS ONLY'
+              : library?.hosted
+                ? 'HOSTED WORKSPACE'
+                : library?.bound
+                  ? 'BOUND LIBRARY · NO AUTH'
+                  : 'LOCAL LIBRARY · NO AUTH · FILE-BACKED'}
           </div>
         </div>
       </header>
@@ -136,6 +142,11 @@ function DeskApp() {
       </aside>
 
       <main className="stage">
+        {library?.demo ? (
+          <div className="banner">
+            Demo workspace — practice manuals only. Changes here reset periodically.
+          </div>
+        ) : null}
         {doctor && !doctor.ok ? (
           <div className="banner doctor-banner">
             Some tools Revdesk needs are missing.

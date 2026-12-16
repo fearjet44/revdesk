@@ -218,6 +218,8 @@ export type LibraryInfo = {
   remote: string
   bound: boolean
   solo: boolean
+  hosted?: boolean
+  demo?: boolean
   library_root: string
   cloned: boolean
 }

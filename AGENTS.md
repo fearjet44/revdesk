@@ -6,7 +6,7 @@ This is the one repo rulebook (`CLAUDE.md` imports it; global rules in `~/.agent
 
 An editor and change-control desk for the people who write and control an operator's manuals (GOM, training program, and so on). The React desk lives in `src/`, backed by the Node server (`server/`) and CLI (`cli/revdesk.ts`) which share the same verbs and library engine.
 
-The **library** is a folder: Markdown leaves with YAML frontmatter plus control YAML (`manuals/`, `control/`, `artifacts/`, `.revdesk/`). When it is a git working tree, Revdesk commits and tags it, and a bound GitHub/GitLab origin is the shared, multi-user layer. There is no Revdesk-hosted server. **Solo file-backed no-auth mode is not a prototype. It stays.**
+The **library** is a folder: Markdown leaves with YAML frontmatter plus control YAML (`manuals/`, `control/`, `artifacts/`, `.revdesk/`). When it is a git working tree, Revdesk commits and tags it, and a bound GitHub/GitLab origin is the optional shared layer. Revdesk also runs as an isolated single-tenant managed workspace (**Ready 4 Manuals**, `r4manuals.com`, `REVDESK_HOSTED=1`) on a persistent volume. **Solo file-backed no-auth mode is not a prototype. It stays.**
 
 ## 2. Read order
 
