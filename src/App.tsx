@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { api } from './api.ts'
+import { api, setUnauthorizedHandler } from './api.ts'
+import { AuthGate } from './components/AuthGate.tsx'
 import { ChangeView } from './components/ChangeView.tsx'
 import { ConfigView } from './components/ConfigView.tsx'
 import { DeskHome } from './components/DeskHome.tsx'
@@ -14,19 +15,95 @@ import { ManualView } from './components/ManualView.tsx'
 import { SectionDesk } from './components/SectionDesk.tsx'
 import { StatusLamp } from './components/StatusLamp.tsx'
 import { useFileDropGuard } from './components/useFileDropGuard.ts'
-import type { DeskPayload, DoctorReport, LibraryInfo } from './types.ts'
+import type { AuthSession, DeskPayload, DoctorReport, LibraryInfo } from './types.ts'
 
 export default function App() {
   useFileDropGuard()
+  const [session, setSession] = useState<AuthSession | null>(null)
+  const [sessionError, setSessionError] = useState<string | null>(null)
+
+  const refreshSession = useCallback(async () => {
+    try {
+      const next = await api.authSession()
+      setSession(next)
+      setSessionError(null)
+    } catch (err) {
+      setSessionError(err instanceof Error ? err.message : 'Unable to reach workspace.')
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    api.authSession().then(
+      (next) => {
+        if (cancelled) return
+        setSession(next)
+        setSessionError(null)
+      },
+      (err: unknown) => {
+        if (cancelled) return
+        setSessionError(err instanceof Error ? err.message : 'Unable to reach workspace.')
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      void refreshSession()
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [refreshSession])
+
+  useEffect(() => {
+    const brand = session?.brand || 'REVDESK'
+    document.title = `${brand} — Controlled Manual Desk`
+  }, [session?.brand])
+
+  async function signOut() {
+    try {
+      await api.authLogout()
+    } finally {
+      await refreshSession()
+    }
+  }
+
+  if (!session) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card panel">
+          {sessionError ? (
+            <div className="auth-form">
+              <div className="banner error">{sessionError}</div>
+              <div className="auth-actions">
+                <button className="btn primary" type="button" onClick={() => void refreshSession()}>
+                  Retry
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="empty">Loading workspace…</div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  if (session.hosted && !session.authenticated) {
+    return <AuthGate session={session} onAuthenticated={refreshSession} />
+  }
+
   return (
     <Routes>
-      <Route path="/issues/:issueId/pdf" element={<ManualPdfView />} />
-      <Route path="*" element={<DeskApp />} />
+      <Route path="/issues/:issueId/pdf" element={<ManualPdfView brand={session.brand} />} />
+      <Route path="*" element={<DeskApp session={session} onSignOut={signOut} />} />
     </Routes>
   )
 }
 
-function DeskApp() {
+function DeskApp({ session, onSignOut }: { session: AuthSession; onSignOut: () => Promise<void> }) {
   const location = useLocation()
   const navigate = useNavigate()
   const [doctor, setDoctor] = useState<DoctorReport | null>(null)
@@ -73,12 +150,15 @@ function DeskApp() {
   )
   const issuedBooks = (desk?.issues ?? []).filter((issue) => currentIssued.has(issue.id))
 
+  const brand = library?.brand || session.brand || 'REVDESK'
+  const proseBrand = brand === 'REVDESK' ? 'Revdesk' : brand
+
   return (
     <div className="desk">
       <header className="mast">
         <div className="mast-brand">
           <Link className="wordmark" to="/">
-            REVDESK
+            {brand}
           </Link>
           <div className="mast-title">Controlled Manual Desk</div>
         </div>
@@ -95,12 +175,19 @@ function DeskApp() {
           <div className="mast-meta">
             {library?.demo
               ? 'DEMO WORKSPACE · PRACTICE BOOKS ONLY'
-              : library?.hosted
-                ? 'HOSTED WORKSPACE'
-                : library?.bound
-                  ? 'BOUND LIBRARY · NO AUTH'
-                  : 'LOCAL LIBRARY · NO AUTH · FILE-BACKED'}
+              : session.hosted && session.user
+                ? `HOSTED WORKSPACE · ${session.user.email}`
+                : library?.hosted
+                  ? 'HOSTED WORKSPACE'
+                  : library?.bound
+                    ? 'BOUND LIBRARY · NO AUTH'
+                    : 'LOCAL LIBRARY · NO AUTH · FILE-BACKED'}
           </div>
+          {session.hosted && session.authenticated ? (
+            <button className="btn ghost" type="button" onClick={() => void onSignOut()}>
+              Sign out
+            </button>
+          ) : null}
         </div>
       </header>
 
@@ -149,14 +236,14 @@ function DeskApp() {
         ) : null}
         {doctor && !doctor.ok ? (
           <div className="banner doctor-banner">
-            Some tools Revdesk needs are missing.
+            Some tools {proseBrand} needs are missing.
             <Link to="/prerequisites">See prerequisites</Link>
           </div>
         ) : null}
         {error ? <div className="banner error">{error}</div> : null}
         <Routes>
           <Route path="/" element={<DeskHome desk={desk} onIngest={() => setIngestOpen(true)} />} />
-          <Route path="/prerequisites" element={<DoctorView onChecked={setDoctor} />} />
+          <Route path="/prerequisites" element={<DoctorView brand={proseBrand} onChecked={setDoctor} />} />
           <Route path="/config" element={<ConfigView onChanged={refresh} />} />
           <Route path="/manuals/:manualId" element={<ManualView onChanged={refresh} />} />
           <Route path="/manuals/:manualId/sections/:sectionId" element={<ManagedSection />} />
@@ -169,6 +256,7 @@ function DeskApp() {
       </main>
       {ingestOpen ? (
         <IngestDialog
+          brand={proseBrand}
           onClose={() => setIngestOpen(false)}
           onDone={async () => {
             await refresh()

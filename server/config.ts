@@ -17,6 +17,7 @@ export type LibraryInfo = {
   solo: boolean
   hosted: boolean
   demo: boolean
+  brand: string
   library_root: string
   config_path: string
   cloned: boolean
@@ -53,6 +54,12 @@ function runtimeFlags(): { hosted: boolean; demo: boolean } {
     hosted: process.env.REVDESK_HOSTED === '1',
     demo: process.env.REVDESK_DEMO_MODE === '1',
   }
+}
+
+export function brandName(flags: { hosted: boolean; demo: boolean } = runtimeFlags()): string {
+  const custom = process.env.REVDESK_BRAND?.trim()
+  if (custom) return custom
+  return flags.hosted || flags.demo ? 'Ready 4 Manuals' : 'REVDESK'
 }
 
 const EMPTY: DeskConfig = { remote: '' }
@@ -118,6 +125,7 @@ export function resolveLibraryRoot(appRoot: string): string {
 export function libraryInfo(appRoot: string): LibraryInfo {
   const cfg = loadDeskConfig(appRoot)
   const flags = runtimeFlags()
+  const brand = brandName(flags)
   const user = userConfigPath()
   const config_path = existsSync(user) ? user : sampleConfigPath(appRoot)
   if (process.env.REVDESK_DATA?.trim()) {
@@ -127,6 +135,7 @@ export function libraryInfo(appRoot: string): LibraryInfo {
       bound: Boolean(cfg.remote),
       solo: false,
       ...flags,
+      brand,
       library_root,
       config_path,
       cloned: existsSync(path.join(library_root, '.git')),
@@ -138,6 +147,7 @@ export function libraryInfo(appRoot: string): LibraryInfo {
       bound: false,
       solo: true,
       ...flags,
+      brand,
       library_root: path.join(appRoot, 'data'),
       config_path,
       cloned: false,
@@ -149,6 +159,7 @@ export function libraryInfo(appRoot: string): LibraryInfo {
     bound: true,
     solo: false,
     ...flags,
+    brand,
     library_root: dest,
     config_path,
     cloned: existsSync(path.join(dest, '.git')),
@@ -158,6 +169,7 @@ export function libraryInfo(appRoot: string): LibraryInfo {
 export function bindRemote(remote: string): LibraryInfo {
   const url = remote.trim()
   const flags = runtimeFlags()
+  const brand = brandName(flags)
   const file = saveDeskConfig({ remote: url })
   if (!url) {
     return {
@@ -165,6 +177,7 @@ export function bindRemote(remote: string): LibraryInfo {
       bound: false,
       solo: true,
       ...flags,
+      brand,
       library_root: '',
       config_path: file,
       cloned: false,
@@ -176,6 +189,7 @@ export function bindRemote(remote: string): LibraryInfo {
     bound: true,
     solo: false,
     ...flags,
+    brand,
     library_root,
     config_path: file,
     cloned: true,

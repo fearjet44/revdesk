@@ -2,7 +2,13 @@ import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api.ts'
 import type { DoctorReport } from '../types.ts'
 
-export function DoctorView({ onChecked }: { onChecked?: (report: DoctorReport) => void }) {
+export function DoctorView({
+  brand = 'Revdesk',
+  onChecked,
+}: {
+  brand?: string
+  onChecked?: (report: DoctorReport) => void
+}) {
   const [report, setReport] = useState<DoctorReport | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -43,7 +49,7 @@ export function DoctorView({ onChecked }: { onChecked?: (report: DoctorReport) =
           <p className="kicker">Desk setup</p>
           <h1>Prerequisites</h1>
           <p className="lede">
-            Revdesk uses a few tools on this machine to make PDFs and keep the library. This is what it found.
+            {brand} uses a few tools on this machine to make PDFs and keep the library. This is what it found.
           </p>
         </div>
         <button className="btn" type="button" disabled={busy} onClick={() => void check()}>
@@ -95,7 +101,7 @@ export function DoctorView({ onChecked }: { onChecked?: (report: DoctorReport) =
           </tbody>
         </table>
       </section>
-      <p className="modal-note">Revdesk does not install these for you. Install them, then Check again.</p>
+      <p className="modal-note">{brand} does not install these for you. Install them, then Check again.</p>
     </>
   )
 }

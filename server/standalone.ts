@@ -6,6 +6,7 @@
 //
 // Env: REVDESK_APP_ROOT (repo or bundle resources), REVDESK_DATA (library),
 // HOST (default 127.0.0.1), PORT (default 0), REVDESK_HOSTED=1, REVDESK_DEMO_MODE=1,
+// ADMIN_CLAIM_TOKEN, REVDESK_BRAND, REVDESK_AUTH_DIR, REVDESK_COOKIE_SECURE,
 // REVDESK_EXIT_ON_STDIN_CLOSE=1 (sidecar mode).
 // Prints one line `REVDESK_LISTENING <url>` once bound.
 

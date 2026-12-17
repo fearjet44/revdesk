@@ -220,8 +220,44 @@ export type LibraryInfo = {
   solo: boolean
   hosted?: boolean
   demo?: boolean
+  brand?: string
   library_root: string
   cloned: boolean
+}
+
+export type AuthUser = {
+  email: string
+  name: string
+  role: 'admin'
+}
+
+export type AuthSession = {
+  hosted: boolean
+  demo: boolean
+  brand: string
+  authenticated: boolean
+  needs_setup: boolean
+  claim_configured: boolean
+  user: AuthUser | null
+}
+
+export type AuthSetupBeginResult = {
+  setup_token: string
+  email: string
+  name: string
+  totp_secret: string
+  otpauth_uri: string
+  issuer: string
+}
+
+export type AuthSetupCompleteResult = {
+  user: AuthUser
+  recovery_codes: string[]
+}
+
+export type AuthLoginResult = {
+  user: AuthUser
+  recovery_codes_remaining: number
 }
 
 export type IngestSectionPreview = {

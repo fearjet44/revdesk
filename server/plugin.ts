@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
+import { handleAuthApi, requireHostedAuth } from './auth.ts'
 import { bindRemote, libraryInfo, resolveLibraryRoot } from './config.ts'
 import { applyIngest, classifyUpload } from './ingest.ts'
 import { figureExt, FIGURE_MAX_BYTES, figureResolver, readFigure, writeFigure } from './figures.ts'
@@ -28,6 +29,8 @@ export function createApiHandler(appRoot: string) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     const url = req.url ?? ''
     if (!url.startsWith('/api/')) return false
+    if (await handleAuthApi(req, res)) return true
+    if (!requireHostedAuth(req, res)) return true
     if (req.method === 'GET' && url.split('?')[0] === '/api/doctor') {
       sendJson(res, 200, doctor())
       return true
@@ -547,6 +550,7 @@ function publicLibrary(info: ReturnType<typeof libraryInfo>) {
     solo: info.solo,
     hosted: info.hosted,
     demo: info.demo,
+    brand: info.brand,
     library_root: info.library_root,
     cloned: info.cloned,
   }

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api } from '../api.ts'
 
-export function ManualPdfView() {
+export function ManualPdfView({ brand = 'REVDESK' }: { brand?: string }) {
   const { issueId } = useParams()
   const [src, setSrc] = useState<string | null>(null)
   const [filename, setFilename] = useState('manual-reference.pdf')
@@ -12,7 +12,7 @@ export function ManualPdfView() {
     if (!issueId) return
     let cancelled = false
     let objectUrl = ''
-    fetch(api.pdfUrl({ issueId }, { kind: 'reference' }))
+    fetch(api.pdfUrl({ issueId }, { kind: 'reference' }), { credentials: 'same-origin' })
       .then(async (response) => {
         if (!response.ok) {
           const data = (await response.json()) as { error?: string }
@@ -50,7 +50,7 @@ export function ManualPdfView() {
     <div className="pdf-desk">
       <header className="pdf-desk-bar">
         <div>
-          <div className="wordmark">REVDESK</div>
+          <div className="wordmark">{brand}</div>
           <p className="pdf-desk-note">
             Reference only — this is not a controlled copy. Header stamp includes the download time.
           </p>

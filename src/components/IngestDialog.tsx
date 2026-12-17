@@ -16,9 +16,11 @@ function isDocxName(name: string): boolean {
 }
 
 export function IngestDialog({
+  brand = 'Revdesk',
   onClose,
   onDone,
 }: {
+  brand?: string
   onClose: () => void
   onDone: () => Promise<void>
 }) {
@@ -93,7 +95,7 @@ export function IngestDialog({
         <div id="ingest-title" className="panel-hd">INGEST A BOOK</div>
         <div className="modal-body">
           <p className="modal-note">
-            Choose a Word file, PDF, or text export. Revdesk inspects the section map, word coverage,
+            Choose a Word file, PDF, or text export. {brand} inspects the section map, word coverage,
             and LEP before writing to the library.
             {practice && !isDocx ? ' A practice copy keeps the section map and fills placeholder text instead.' : ''}
           </p>

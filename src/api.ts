@@ -1,4 +1,8 @@
 import type {
+  AuthLoginResult,
+  AuthSession,
+  AuthSetupBeginResult,
+  AuthSetupCompleteResult,
   ChangeAction,
   ChangeRecord,
   DeskPayload,
@@ -21,20 +25,40 @@ import type {
   TrRecord,
 } from './types.ts'
 
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers ?? {}),
     },
   })
   const data = (await response.json()) as T & { error?: string }
-  if (!response.ok) throw new Error(data.error ?? `Request failed (${response.status})`)
+  if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/api/auth/')) {
+      unauthorizedHandler?.()
+    }
+    throw new Error(data.error ?? `Request failed (${response.status})`)
+  }
   return data
 }
 
 export const api = {
+  authSession: () => request<AuthSession>('/api/auth/session'),
+  authSetupBegin: (body: { claim_token: string; email: string; password: string; name?: string }) =>
+    request<AuthSetupBeginResult>('/api/auth/setup/begin', { method: 'POST', body: JSON.stringify(body) }),
+  authSetupComplete: (body: { setup_token: string; totp_code: string }) =>
+    request<AuthSetupCompleteResult>('/api/auth/setup/complete', { method: 'POST', body: JSON.stringify(body) }),
+  authLogin: (body: { email: string; password: string; code: string }) =>
+    request<AuthLoginResult>('/api/auth/login', { method: 'POST', body: JSON.stringify(body) }),
+  authLogout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST', body: '{}' }),
   desk: () => request<DeskPayload>('/api/desk'),
   launched: (manualId: string) => request<LaunchedStatus>(`/api/launched/${manualId}`),
   manuals: () => request<ManualRecord[]>('/api/manuals'),
