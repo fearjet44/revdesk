@@ -6,7 +6,9 @@
 //
 // Env: REVDESK_APP_ROOT (repo or bundle resources), REVDESK_DATA (library),
 // HOST (default 127.0.0.1), PORT (default 0), REVDESK_HOSTED=1, REVDESK_DEMO_MODE=1,
-// ADMIN_CLAIM_TOKEN, REVDESK_BRAND, REVDESK_AUTH_DIR, REVDESK_COOKIE_SECURE,
+// ADMIN_CLAIM_TOKEN, ADMIN_EMAIL, ADMIN_NAME, R4M_PLAN, PUBLIC_URL, COOKIE_SECURE,
+// MAIL_PROVIDER, MAIL_FROM, SMTP_*, POSTMARK_*, RESEND_API_KEY, REVDESK_MAIL_SINK,
+// REVDESK_BRAND, REVDESK_AUTH_DIR, REVDESK_COOKIE_SECURE,
 // REVDESK_EXIT_ON_STDIN_CLOSE=1 (sidecar mode).
 // Prints one line `REVDESK_LISTENING <url>` once bound.
 
@@ -14,6 +16,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type ServerResponse } from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { maybeSendFirstBootWelcome } from './auth.ts'
 import { bootstrapLibrary, resolveLibraryRoot } from './config.ts'
 import { createApiHandler } from './plugin.ts'
 import { doctor } from './tools.ts'
@@ -61,6 +64,12 @@ const appVersion = readAppVersion(appRoot)
 if (process.env.REVDESK_DATA?.trim() && (hosted || demo || process.env.REVDESK_BOOTSTRAP === '1')) {
   bootstrapLibrary(resolveLibraryRoot(appRoot), {
     demoSource: demo ? path.join(appRoot, 'data') : undefined,
+  })
+}
+if (hosted) {
+  void maybeSendFirstBootWelcome().catch((err: unknown) => {
+    const msg = err instanceof Error ? err.message : 'unknown error'
+    console.warn(`[revdesk] first-boot welcome check failed: ${msg}`)
   })
 }
 

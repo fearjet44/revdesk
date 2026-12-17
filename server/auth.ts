@@ -1,8 +1,9 @@
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
-import { brandName, userConfigPath } from './config.ts'
+import { brandName, hostedPlan, publicUrl, userConfigPath } from './config.ts'
+import { isMailConfigured, sendMail } from './mail.ts'
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -11,18 +12,25 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const SESSION_MAX_AGE_SEC = 7 * 24 * 60 * 60
 const MAX_SESSIONS = 20
 const SETUP_TTL_MS = 15 * 60 * 1000
+const EMAIL_CODE_TTL_MS = 10 * 60 * 1000
+const WELCOME_CLAIM_TTL_MS = 72 * 60 * 60 * 1000
+const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000
 const RATE_WINDOW_MS = 15 * 60 * 1000
 const RATE_MAX_FAILS = 10
 const MIN_PASSWORD_LEN = 12
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+export type MfaMethod = 'totp' | 'email' | 'none'
 
 type AdminRecord = {
   email: string
   name: string
   role: 'admin'
   password_hash: string
-  totp_secret: string
+  mfa_method: MfaMethod
+  totp_secret: string | null
   last_totp_step: number | null
+  email_verified: boolean
   recovery_hashes: string[]
   created_at: string
 }
@@ -34,19 +42,48 @@ type SessionRecord = {
   expires_at: string
 }
 
+type WelcomeClaimRecord = {
+  token_hash: string
+  email: string
+  name: string | null
+  expires_at: string
+  sent_at: string
+}
+
+type PendingSetupRecord = {
+  token_hash: string
+  email: string
+  name: string
+  password_hash: string
+  mfa_method: MfaMethod
+  totp_secret: string | null
+  email_code_hash: string | null
+  email_code_expires_at: string | null
+  expires_at: string
+}
+
+type LoginChallengeRecord = {
+  token_hash: string
+  email: string
+  code_hash: string
+  expires_at: string
+}
+
+type PasswordResetRecord = {
+  token_hash: string
+  email: string
+  expires_at: string
+}
+
 type HostedAuthState = {
   version: 1
   signing_key: string
   admin: AdminRecord | null
   sessions: SessionRecord[]
-}
-
-type PendingSetupPayload = {
-  email: string
-  name: string
-  password_hash: string
-  totp_secret: string
-  exp: number
+  welcome_claim: WelcomeClaimRecord | null
+  pending_setup: PendingSetupRecord | null
+  login_challenge: LoginChallengeRecord | null
+  password_reset: PasswordResetRecord | null
 }
 
 const failedAttempts = new Map<string, number[]>()
@@ -77,6 +114,30 @@ function newState(): HostedAuthState {
     signing_key: randomBytes(32).toString('hex'),
     admin: null,
     sessions: [],
+    welcome_claim: null,
+    pending_setup: null,
+    login_challenge: null,
+    password_reset: null,
+  }
+}
+
+function normalizeAdmin(raw: Partial<AdminRecord> | null | undefined): AdminRecord | null {
+  if (!raw || typeof raw.email !== 'string' || typeof raw.password_hash !== 'string') return null
+  const mfa: MfaMethod =
+    raw.mfa_method === 'email' || raw.mfa_method === 'none' || raw.mfa_method === 'totp'
+      ? raw.mfa_method
+      : 'totp'
+  return {
+    email: raw.email,
+    name: typeof raw.name === 'string' && raw.name ? raw.name : 'Workspace Admin',
+    role: 'admin',
+    password_hash: raw.password_hash,
+    mfa_method: mfa,
+    totp_secret: typeof raw.totp_secret === 'string' ? raw.totp_secret : null,
+    last_totp_step: typeof raw.last_totp_step === 'number' ? raw.last_totp_step : null,
+    email_verified: typeof raw.email_verified === 'boolean' ? raw.email_verified : true,
+    recovery_hashes: Array.isArray(raw.recovery_hashes) ? raw.recovery_hashes : [],
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : new Date().toISOString(),
   }
 }
 
@@ -91,8 +152,12 @@ function readAuthState(): HostedAuthState | null {
     return {
       version: 1,
       signing_key: raw.signing_key,
-      admin: raw.admin ?? null,
+      admin: normalizeAdmin(raw.admin),
       sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
+      welcome_claim: raw.welcome_claim ?? null,
+      pending_setup: raw.pending_setup ?? null,
+      login_challenge: raw.login_challenge ?? null,
+      password_reset: raw.password_reset ?? null,
     }
   } catch {
     return null
@@ -111,6 +176,10 @@ function writeAuthState(state: HostedAuthState): void {
     signing_key: state.signing_key,
     admin: state.admin,
     sessions: activeSessions,
+    welcome_claim: state.welcome_claim,
+    pending_setup: state.pending_setup,
+    login_challenge: state.login_challenge,
+    password_reset: state.password_reset,
   }
   const target = authStatePath()
   const tmp = `${target}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`
@@ -266,38 +335,212 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex')
 }
 
-function signSetupToken(signingKey: string, payload: PendingSetupPayload): string {
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
-  const mac = createHmac('sha256', signingKey).update(encoded).digest('hex')
-  return `${encoded}.${mac}`
+function hmacHex(signingKey: string, value: string): string {
+  return createHmac('sha256', signingKey).update(value).digest('hex')
 }
 
-function verifySetupToken(signingKey: string, token: string): PendingSetupPayload | null {
-  const dot = token.indexOf('.')
-  if (dot <= 0) return null
-  const encoded = token.slice(0, dot)
-  const sig = token.slice(dot + 1)
-  if (!sig) return null
-  const expected = createHmac('sha256', signingKey).update(encoded).digest('hex')
-  const sigBuf = Buffer.from(sig, 'utf8')
-  const expBuf = Buffer.from(expected, 'utf8')
-  if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) return null
+function timingSafeEqualHex(aHex: string, bHex: string): boolean {
+  if (!aHex || aHex.length !== bHex.length) return false
+  const a = Buffer.from(aHex, 'utf8')
+  const b = Buffer.from(bHex, 'utf8')
+  return timingSafeEqual(a, b)
+}
+
+function generateEmailCode(): string {
+  return String(randomInt(0, 1_000_000)).padStart(6, '0')
+}
+
+function hasValidWelcomeClaim(state: HostedAuthState | null): boolean {
+  if (!state?.welcome_claim) return false
+  return Date.parse(state.welcome_claim.expires_at) > Date.now()
+}
+
+function matchesWelcomeClaim(state: HostedAuthState, provided: string): boolean {
+  if (!hasValidWelcomeClaim(state) || !state.welcome_claim) return false
+  const clean = provided.trim()
+  if (!clean) return false
+  return timingSafeEqualHex(sha256Hex(clean), state.welcome_claim.token_hash)
+}
+
+function buildWelcomeEmailText(opts: {
+  brand: string
+  recipientName: string
+  claimUrl: string
+  expiresAt: string
+  mfaOptional: boolean
+  mailConfigured: boolean
+}): string {
+  const greeting = opts.recipientName ? `Hi ${opts.recipientName},` : 'Hello,'
+  const twoFactorLine = opts.mfaOptional
+    ? opts.mailConfigured
+      ? '- Email verification & optional 2FA: During setup, you will verify your email with a 6-digit code. Two-factor authentication (2FA) is optional on Solo workspaces and can be enabled during setup or later.'
+      : '- Two-factor authentication (2FA): Optional on Solo workspaces.'
+    : opts.mailConfigured
+      ? '- Two-factor authentication (2FA): Required on Team workspaces. During setup, choose a 6-digit email verification code (default) or an authenticator app (TOTP), and save your recovery codes.'
+      : '- Two-factor authentication (2FA): Required on Team workspaces using an authenticator app (TOTP). Save your recovery codes.'
+  return [
+    greeting,
+    '',
+    `Your ${opts.brand} workspace is ready to claim.`,
+    '',
+    'Open this single-use setup link to create your administrator account:',
+    opts.claimUrl,
+    '',
+    'What to expect during setup:',
+    '- Work email and password: Enter your administrator email and choose a password (at least 12 characters).',
+    twoFactorLine,
+    '',
+    `This single-use link expires in 72 hours (${opts.expiresAt}).`,
+  ].join('\n')
+}
+
+async function sendWelcomeClaimEmail(
+  email: string,
+  opts: { name?: string; force?: boolean } = {},
+): Promise<{ sent: boolean; recipient?: string; expiresAt?: string; skipped?: string; error?: string }> {
+  const cleanEmail = email.trim().toLowerCase()
+  if (!EMAIL_RE.test(cleanEmail)) {
+    return { sent: false, skipped: 'invalid_email' }
+  }
+  const state = readAuthState() ?? newState()
+  if (state.admin) {
+    return { sent: false, skipped: 'already_claimed' }
+  }
+  if (!opts.force && hasValidWelcomeClaim(state)) {
+    return { sent: false, skipped: 'already_sent' }
+  }
+  const base = publicUrl()
+  if (!base) {
+    return { sent: false, skipped: 'missing_public_url' }
+  }
+  if (!isMailConfigured()) {
+    return { sent: false, skipped: 'mail_unconfigured' }
+  }
+
+  const hosted = isHosted()
+  const demo = isDemo()
+  const brand = brandName({ hosted, demo })
+  const plan = hostedPlan({ hosted, demo })
+  const mfaOptional = plan === 'solo'
+  const rawToken = randomBytes(32).toString('base64url')
+  const now = Date.now()
+  const expiresAt = new Date(now + WELCOME_CLAIM_TTL_MS).toISOString()
+  const recipientName = (opts.name ?? '').trim()
+
+  const prevClaim = state.welcome_claim
+  state.welcome_claim = {
+    token_hash: sha256Hex(rawToken),
+    email: cleanEmail,
+    name: recipientName || null,
+    expires_at: expiresAt,
+    sent_at: new Date(now).toISOString(),
+  }
+  writeAuthState(state)
+
+  const claimUrl = `${base}/?claim=${encodeURIComponent(rawToken)}`
   try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<PendingSetupPayload>
-    if (
-      !parsed ||
-      typeof parsed.email !== 'string' ||
-      typeof parsed.name !== 'string' ||
-      typeof parsed.password_hash !== 'string' ||
-      typeof parsed.totp_secret !== 'string' ||
-      typeof parsed.exp !== 'number'
-    ) {
-      return null
+    await sendMail({
+      to: cleanEmail,
+      subject: `Welcome to ${brand} — claim your workspace`,
+      text: buildWelcomeEmailText({
+        brand,
+        recipientName,
+        claimUrl,
+        expiresAt,
+        mfaOptional,
+        mailConfigured: true,
+      }),
+    })
+    console.log(`[revdesk] sent admin welcome email (expires ${expiresAt})`)
+    return { sent: true, recipient: cleanEmail, expiresAt }
+  } catch (err) {
+    const rollback = readAuthState()
+    if (rollback) {
+      rollback.welcome_claim = prevClaim
+      writeAuthState(rollback)
     }
-    if (Date.now() > parsed.exp) return null
-    return parsed as PendingSetupPayload
-  } catch {
-    return null
+    const message = err instanceof Error ? err.message : 'send failed'
+    console.warn(`[revdesk] admin welcome email failed: ${message}`)
+    return { sent: false, error: message }
+  }
+}
+
+export async function maybeSendFirstBootWelcome(): Promise<{
+  sent: boolean
+  skipped?: string
+  error?: string
+}> {
+  if (!isHosted()) return { sent: false, skipped: 'not_hosted' }
+  const adminEmail = process.env.ADMIN_EMAIL?.trim() ?? ''
+  if (!adminEmail) return { sent: false, skipped: 'missing_admin_email' }
+  return sendWelcomeClaimEmail(adminEmail, {
+    name: process.env.ADMIN_NAME?.trim() || '',
+    force: false,
+  })
+}
+
+export async function resendWelcomeEmail(emailOverride?: string): Promise<{
+  recipient: string
+  expiresAt: string
+}> {
+  const targetEmail = (emailOverride?.trim() || process.env.ADMIN_EMAIL?.trim() || '').trim()
+  if (!EMAIL_RE.test(targetEmail)) {
+    throw new Error('Provide --email <addr> or set ADMIN_EMAIL.')
+  }
+  if (!publicUrl()) {
+    throw new Error('PUBLIC_URL must be configured to build a workspace claim link.')
+  }
+  if (!isMailConfigured()) {
+    throw new Error('Email delivery is not configured on this server.')
+  }
+  const result = await sendWelcomeClaimEmail(targetEmail, {
+    name: process.env.ADMIN_NAME?.trim() || '',
+    force: true,
+  })
+  if (!result.sent || !result.recipient || !result.expiresAt) {
+    throw new Error(result.error || result.skipped || 'Unable to send welcome email.')
+  }
+  return { recipient: result.recipient, expiresAt: result.expiresAt }
+}
+
+export function resetAdminMfa(): { email: string; mfa_method: MfaMethod } {
+  const state = readAuthState()
+  if (!state?.admin) {
+    throw new Error('No workspace administrator has been configured yet.')
+  }
+  state.admin.mfa_method = 'none'
+  state.admin.totp_secret = null
+  state.admin.last_totp_step = null
+  state.login_challenge = null
+  state.sessions = []
+  writeAuthState(state)
+  return { email: state.admin.email, mfa_method: state.admin.mfa_method }
+}
+
+export function hostedAuthStatus() {
+  const hosted = isHosted()
+  const demo = isDemo()
+  const state = readAuthState()
+  return {
+    hosted,
+    demo,
+    plan: hostedPlan({ hosted, demo }),
+    brand: brandName({ hosted, demo }),
+    auth_path: authStatePath(),
+    mail_configured: isMailConfigured(),
+    claim_configured: Boolean(process.env.ADMIN_CLAIM_TOKEN?.trim()) || hasValidWelcomeClaim(state),
+    welcome_claim_pending: hasValidWelcomeClaim(state),
+    admin: state?.admin
+      ? {
+          email: state.admin.email,
+          name: state.admin.name,
+          mfa_method: state.admin.mfa_method,
+          email_verified: state.admin.email_verified,
+          recovery_codes_remaining: state.admin.recovery_hashes.length,
+          created_at: state.admin.created_at,
+        }
+      : null,
+    active_sessions: state ? state.sessions.filter((s) => Date.parse(s.expires_at) > Date.now()).length : 0,
   }
 }
 
@@ -322,6 +565,9 @@ function parseCookies(req: IncomingMessage): Record<string, string> {
 }
 
 function isSecureRequest(req: IncomingMessage): boolean {
+  const raw = process.env.COOKIE_SECURE?.trim().toLowerCase()
+  if (raw === '1' || raw === 'true') return true
+  if (raw === '0' || raw === 'false') return false
   if (process.env.REVDESK_COOKIE_SECURE === '1') return true
   const xfProto = req.headers['x-forwarded-proto']
   const proto = Array.isArray(xfProto) ? xfProto[0] : xfProto
@@ -369,6 +615,18 @@ function verifySameOrigin(req: IncomingMessage): boolean {
   if (!rawHost) return false
   const targetHost = rawHost.split(',')[0].trim().toLowerCase()
   return Boolean(originHost) && originHost === targetHost
+}
+
+function requestBaseUrl(req: IncomingMessage): string {
+  const configured = publicUrl()
+  if (configured) return configured
+  const xfProto = req.headers['x-forwarded-proto']
+  const protoRaw = Array.isArray(xfProto) ? xfProto[0] : xfProto
+  const proto = protoRaw?.split(',')[0].trim().toLowerCase() || (isSecureRequest(req) ? 'https' : 'http')
+  const xfHost = req.headers['x-forwarded-host']
+  const hostRaw = Array.isArray(xfHost) ? xfHost[0] : xfHost || req.headers.host
+  const host = hostRaw?.split(',')[0].trim() || '127.0.0.1'
+  return `${proto}://${host}`
 }
 
 function clientIp(req: IncomingMessage): string {
@@ -449,21 +707,50 @@ function createSessionRecord(email: string): { rawToken: string; record: Session
   }
 }
 
+function pendingSetupResponse(setupToken: string, pending: PendingSetupRecord, brand: string) {
+  if (pending.mfa_method === 'totp' && pending.totp_secret) {
+    return {
+      setup_token: setupToken,
+      email: pending.email,
+      name: pending.name,
+      mfa_method: 'totp' as const,
+      totp_secret: pending.totp_secret,
+      otpauth_uri: buildOtpAuthUri(brand, pending.email, pending.totp_secret),
+      issuer: brand,
+    }
+  }
+  return {
+    setup_token: setupToken,
+    email: pending.email,
+    name: pending.name,
+    mfa_method: pending.mfa_method,
+    email_verification: true,
+    issuer: brand,
+  }
+}
+
 export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
-  const pathname = decodeURIComponent(new URL(req.url ?? '/', 'http://revdesk.local').pathname)
+  const url = new URL(req.url ?? '/', 'http://revdesk.local')
+  const pathname = decodeURIComponent(url.pathname)
   if (!pathname.startsWith('/api/auth/')) return false
 
   const method = (req.method ?? 'GET').toUpperCase()
   const hosted = isHosted()
   const demo = isDemo()
   const brand = brandName({ hosted, demo })
+  const plan = hostedPlan({ hosted, demo })
+  const mailConfigured = isMailConfigured()
 
   if (method === 'GET' && pathname === '/api/auth/session') {
     if (!hosted) {
       sendJson(res, 200, {
         hosted: false,
         demo,
+        plan,
         brand,
+        mail_configured: mailConfigured,
+        mfa_optional: false,
+        login_mfa_mode: null,
         authenticated: true,
         needs_setup: false,
         claim_configured: false,
@@ -476,10 +763,14 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
     sendJson(res, 200, {
       hosted: true,
       demo,
+      plan,
       brand,
+      mail_configured: mailConfigured,
+      mfa_optional: plan === 'solo',
+      login_mfa_mode: state?.admin ? state.admin.mfa_method : null,
       authenticated: Boolean(user),
       needs_setup: !state?.admin,
-      claim_configured: Boolean(process.env.ADMIN_CLAIM_TOKEN?.trim()),
+      claim_configured: Boolean(process.env.ADMIN_CLAIM_TOKEN?.trim()) || hasValidWelcomeClaim(state),
       user: user ? publicUser(user) : null,
     })
     return true
@@ -495,13 +786,37 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
     return true
   }
 
+  if (method === 'GET' && pathname === '/api/auth/setup/pending') {
+    const token = (url.searchParams.get('token') ?? '').trim()
+    const state = readAuthState()
+    if (!token || !state || state.admin || !state.pending_setup) {
+      sendJson(res, 404, { error: 'No pending setup found.' })
+      return true
+    }
+    if (
+      Date.parse(state.pending_setup.expires_at) <= Date.now() ||
+      !timingSafeEqualHex(sha256Hex(token), state.pending_setup.token_hash)
+    ) {
+      sendJson(res, 404, { error: 'Setup session expired. Start again.' })
+      return true
+    }
+    sendJson(res, 200, pendingSetupResponse(token, state.pending_setup, brand))
+    return true
+  }
+
   if (method === 'POST' && pathname === '/api/auth/setup/begin') {
     const ip = clientIp(req)
     if (isRateLimited(ip)) {
       sendJson(res, 429, { error: 'Too many failed attempts. Try again later.' })
       return true
     }
-    let body: { claim_token?: string; email?: string; password?: string; name?: string }
+    let body: {
+      claim_token?: string
+      email?: string
+      password?: string
+      name?: string
+      mfa_method?: string
+    }
     try {
       body = await readJsonBody(req)
     } catch {
@@ -514,15 +829,20 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
       return true
     }
     const expectedClaim = process.env.ADMIN_CLAIM_TOKEN?.trim() ?? ''
-    if (!expectedClaim) {
+    const hasWelcome = hasValidWelcomeClaim(state)
+    if (!expectedClaim && !hasWelcome) {
       sendJson(res, 503, { error: 'Workspace setup code is not configured.' })
       return true
     }
-    if (!verifyClaimToken(body.claim_token ?? '', expectedClaim)) {
+    const providedClaim = body.claim_token ?? ''
+    const envOk = expectedClaim ? verifyClaimToken(providedClaim, expectedClaim) : false
+    const welcomeOk = matchesWelcomeClaim(state, providedClaim)
+    if (!envOk && !welcomeOk) {
       recordFailure(ip)
       sendJson(res, 403, { error: 'Invalid setup code.' })
       return true
     }
+
     const email = (body.email ?? '').trim().toLowerCase()
     if (!EMAIL_RE.test(email)) {
       sendJson(res, 400, { error: 'Enter a valid work email address.' })
@@ -533,33 +853,111 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
       sendJson(res, 400, { error: `Password must be at least ${MIN_PASSWORD_LEN} characters.` })
       return true
     }
-    const name = (body.name ?? '').trim() || 'Chief Pilot'
-    const totp_secret = generateTotpSecret()
-    const password_hash = hashPassword(password)
-    if (!existsSync(authStatePath())) {
-      writeAuthState(state)
+    const requestedMfa = (body.mfa_method ?? 'totp').trim().toLowerCase()
+    if (requestedMfa !== 'totp' && requestedMfa !== 'email' && requestedMfa !== 'none') {
+      sendJson(res, 400, { error: 'Choose a valid verification method.' })
+      return true
     }
+    if (requestedMfa === 'none' && plan !== 'solo') {
+      sendJson(res, 400, { error: 'Two-factor authentication is required for this workspace.' })
+      return true
+    }
+    if (requestedMfa === 'email' && !mailConfigured) {
+      sendJson(res, 400, { error: 'Email delivery is not configured on this server.' })
+      return true
+    }
+
+    const mfaMethod: MfaMethod = requestedMfa
+    const name = (body.name ?? '').trim() || 'Workspace Admin'
+    const password_hash = hashPassword(password)
     clearFailures(ip)
-    const setup_token = signSetupToken(state.signing_key, {
+
+    if (mfaMethod === 'none' && !mailConfigured) {
+      const admin: AdminRecord = {
+        email,
+        name,
+        role: 'admin',
+        password_hash,
+        mfa_method: 'none',
+        totp_secret: null,
+        last_totp_step: null,
+        email_verified: false,
+        recovery_hashes: [],
+        created_at: new Date().toISOString(),
+      }
+      const session = createSessionRecord(admin.email)
+      state.admin = admin
+      state.welcome_claim = null
+      state.pending_setup = null
+      state.sessions.push(session.record)
+      writeAuthState(state)
+      setSessionCookie(res, req, session.rawToken)
+      sendJson(res, 200, {
+        completed: true,
+        user: publicUser(admin),
+        recovery_codes: [],
+        mfa_method: 'none',
+      })
+      return true
+    }
+
+    const setupToken = randomBytes(32).toString('base64url')
+    const now = Date.now()
+    if (mfaMethod === 'totp') {
+      const totp_secret = generateTotpSecret()
+      state.pending_setup = {
+        token_hash: sha256Hex(setupToken),
+        email,
+        name,
+        password_hash,
+        mfa_method: 'totp',
+        totp_secret,
+        email_code_hash: null,
+        email_code_expires_at: null,
+        expires_at: new Date(now + SETUP_TTL_MS).toISOString(),
+      }
+      writeAuthState(state)
+      sendJson(res, 200, pendingSetupResponse(setupToken, state.pending_setup, brand))
+      return true
+    }
+
+    const code = generateEmailCode()
+    state.pending_setup = {
+      token_hash: sha256Hex(setupToken),
       email,
       name,
       password_hash,
-      totp_secret,
-      exp: Date.now() + SETUP_TTL_MS,
-    })
-    sendJson(res, 200, {
-      setup_token,
-      email,
-      name,
-      totp_secret,
-      otpauth_uri: buildOtpAuthUri(brand, email, totp_secret),
-      issuer: brand,
-    })
+      mfa_method: mfaMethod,
+      totp_secret: null,
+      email_code_hash: hmacHex(state.signing_key, code),
+      email_code_expires_at: new Date(now + EMAIL_CODE_TTL_MS).toISOString(),
+      expires_at: new Date(now + SETUP_TTL_MS).toISOString(),
+    }
+    writeAuthState(state)
+    try {
+      await sendMail({
+        to: email,
+        subject: `Your ${brand} verification code`,
+        text: [
+          `Your ${brand} verification code is: ${code}`,
+          '',
+          'Enter this 6-digit code to finish claiming your workspace. It expires in 10 minutes.',
+        ].join('\n'),
+      })
+    } catch (err) {
+      state.pending_setup = null
+      writeAuthState(state)
+      sendJson(res, 502, {
+        error: err instanceof Error ? err.message : 'Unable to send verification email.',
+      })
+      return true
+    }
+    sendJson(res, 200, pendingSetupResponse(setupToken, state.pending_setup, brand))
     return true
   }
 
   if (method === 'POST' && pathname === '/api/auth/setup/complete') {
-    let body: { setup_token?: string; totp_code?: string }
+    let body: { setup_token?: string; totp_code?: string; code?: string }
     try {
       body = await readJsonBody(req)
     } catch {
@@ -575,35 +973,76 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
       sendJson(res, 409, { error: 'Workspace administrator is already configured.' })
       return true
     }
-    const pending = verifySetupToken(state.signing_key, (body.setup_token ?? '').trim())
-    if (!pending) {
+    const setupToken = (body.setup_token ?? '').trim()
+    const pending = state.pending_setup
+    if (
+      !setupToken ||
+      !pending ||
+      Date.parse(pending.expires_at) <= Date.now() ||
+      !timingSafeEqualHex(sha256Hex(setupToken), pending.token_hash)
+    ) {
       sendJson(res, 400, { error: 'Setup session expired. Start again.' })
       return true
     }
-    const check = verifyTotpCode(pending.totp_secret, body.totp_code ?? '')
-    if (!check.valid || check.step === null) {
-      sendJson(res, 401, { error: 'Invalid 6-digit authenticator code.' })
-      return true
+
+    const submitted = (body.code ?? body.totp_code ?? '').trim()
+    let lastTotpStep: number | null = null
+    let emailVerified = false
+    let recovery_codes: string[] = []
+
+    if (pending.mfa_method === 'totp') {
+      if (!pending.totp_secret) {
+        sendJson(res, 400, { error: 'Setup session expired. Start again.' })
+        return true
+      }
+      const check = verifyTotpCode(pending.totp_secret, submitted)
+      if (!check.valid || check.step === null) {
+        sendJson(res, 401, { error: 'Invalid 6-digit authenticator code.' })
+        return true
+      }
+      lastTotpStep = check.step
+      recovery_codes = generateRecoveryCodes(8)
+    } else {
+      const codeClean = submitted.replace(/[\s-]+/g, '')
+      if (
+        !pending.email_code_hash ||
+        !pending.email_code_expires_at ||
+        Date.parse(pending.email_code_expires_at) <= Date.now() ||
+        !/^\d{6}$/.test(codeClean) ||
+        !timingSafeEqualHex(hmacHex(state.signing_key, codeClean), pending.email_code_hash)
+      ) {
+        sendJson(res, 401, { error: 'Invalid or expired 6-digit email code.' })
+        return true
+      }
+      emailVerified = true
+      if (pending.mfa_method === 'email') {
+        recovery_codes = generateRecoveryCodes(8)
+      }
     }
-    const recovery_codes = generateRecoveryCodes(8)
+
     const admin: AdminRecord = {
       email: pending.email,
       name: pending.name,
       role: 'admin',
       password_hash: pending.password_hash,
+      mfa_method: pending.mfa_method,
       totp_secret: pending.totp_secret,
-      last_totp_step: check.step,
+      last_totp_step: lastTotpStep,
+      email_verified: emailVerified,
       recovery_hashes: recovery_codes.map((code) => hashRecoveryCode(state.signing_key, code)),
       created_at: new Date().toISOString(),
     }
     const session = createSessionRecord(admin.email)
     state.admin = admin
+    state.pending_setup = null
+    state.welcome_claim = null
     state.sessions.push(session.record)
     writeAuthState(state)
     setSessionCookie(res, req, session.rawToken)
     sendJson(res, 200, {
       user: publicUser(admin),
       recovery_codes,
+      mfa_method: admin.mfa_method,
     })
     return true
   }
@@ -619,7 +1058,7 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
       sendJson(res, 429, { error: 'Too many failed attempts. Try again later.' })
       return true
     }
-    let body: { email?: string; password?: string; code?: string }
+    let body: { email?: string; password?: string; code?: string; challenge_token?: string }
     try {
       body = await readJsonBody(req)
     } catch {
@@ -629,28 +1068,107 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
     const email = (body.email ?? '').trim().toLowerCase()
     const password = body.password ?? ''
     const code = (body.code ?? '').trim()
+    const challengeToken = (body.challenge_token ?? '').trim()
     const admin = state.admin
 
     const emailOk = email === admin.email
     const passwordOk = verifyPassword(password, admin.password_hash)
 
+    if (!emailOk || !passwordOk) {
+      recordFailure(ip)
+      sendJson(res, 401, { error: 'Invalid email, password, or verification code.' })
+      return true
+    }
+
+    if (admin.mfa_method === 'none') {
+      clearFailures(ip)
+      const session = createSessionRecord(admin.email)
+      state.sessions.push(session.record)
+      writeAuthState(state)
+      setSessionCookie(res, req, session.rawToken)
+      sendJson(res, 200, {
+        user: publicUser(admin),
+        recovery_codes_remaining: admin.recovery_hashes.length,
+      })
+      return true
+    }
+
+    const findRecoveryMatch = (candidate: string): number => {
+      if (!candidate) return -1
+      const candidateHash = hashRecoveryCode(state.signing_key, candidate)
+      return admin.recovery_hashes.findIndex((h) => timingSafeEqualHex(h, candidateHash))
+    }
+
+    if (admin.mfa_method === 'email' && !code) {
+      if (!mailConfigured) {
+        sendJson(res, 503, { error: 'Email delivery is not configured on this server.' })
+        return true
+      }
+      const loginCode = generateEmailCode()
+      const nextChallengeToken = randomBytes(24).toString('base64url')
+      const now = Date.now()
+      state.login_challenge = {
+        token_hash: sha256Hex(nextChallengeToken),
+        email: admin.email,
+        code_hash: hmacHex(state.signing_key, loginCode),
+        expires_at: new Date(now + EMAIL_CODE_TTL_MS).toISOString(),
+      }
+      writeAuthState(state)
+      try {
+        await sendMail({
+          to: admin.email,
+          subject: `Your ${brand} sign-in code`,
+          text: [
+            `Your ${brand} sign-in verification code is: ${loginCode}`,
+            '',
+            'Enter this 6-digit code to finish signing in. It expires in 10 minutes.',
+          ].join('\n'),
+        })
+      } catch (err) {
+        state.login_challenge = null
+        writeAuthState(state)
+        sendJson(res, 502, {
+          error: err instanceof Error ? err.message : 'Unable to send sign-in code.',
+        })
+        return true
+      }
+      sendJson(res, 200, {
+        challenge_required: true,
+        method: 'email',
+        challenge_token: nextChallengeToken,
+      })
+      return true
+    }
+
     let totpStep: number | null = null
     let usedRecoveryIndex = -1
-    if (emailOk && passwordOk) {
-      const totp = verifyTotpCode(admin.totp_secret, code, { lastUsedStep: admin.last_totp_step })
-      if (totp.valid && totp.step !== null) {
-        totpStep = totp.step
+    let emailChallengeMatched = false
+
+    if (admin.mfa_method === 'totp') {
+      if (admin.totp_secret) {
+        const totp = verifyTotpCode(admin.totp_secret, code, { lastUsedStep: admin.last_totp_step })
+        if (totp.valid && totp.step !== null) totpStep = totp.step
+      }
+      if (totpStep === null) usedRecoveryIndex = findRecoveryMatch(code)
+    } else if (admin.mfa_method === 'email') {
+      const codeClean = code.replace(/[\s-]+/g, '')
+      const challenge = state.login_challenge
+      if (
+        challenge &&
+        challenge.email === admin.email &&
+        challengeToken &&
+        Date.parse(challenge.expires_at) > Date.now() &&
+        timingSafeEqualHex(sha256Hex(challengeToken), challenge.token_hash) &&
+        /^\d{6}$/.test(codeClean) &&
+        timingSafeEqualHex(hmacHex(state.signing_key, codeClean), challenge.code_hash)
+      ) {
+        emailChallengeMatched = true
       } else {
-        const candidateHash = hashRecoveryCode(state.signing_key, code)
-        const candidateBuf = Buffer.from(candidateHash, 'utf8')
-        usedRecoveryIndex = admin.recovery_hashes.findIndex((h) => {
-          const buf = Buffer.from(h, 'utf8')
-          return buf.length === candidateBuf.length && timingSafeEqual(buf, candidateBuf)
-        })
+        usedRecoveryIndex = findRecoveryMatch(code)
       }
     }
 
-    if (!emailOk || !passwordOk || (totpStep === null && usedRecoveryIndex < 0)) {
+    if (totpStep === null && !emailChallengeMatched && usedRecoveryIndex < 0) {
       recordFailure(ip)
       sendJson(res, 401, { error: 'Invalid email, password, or verification code.' })
       return true
@@ -658,8 +1176,11 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
 
     if (totpStep !== null) {
       admin.last_totp_step = totpStep
+    } else if (emailChallengeMatched) {
+      state.login_challenge = null
     } else if (usedRecoveryIndex >= 0) {
       admin.recovery_hashes.splice(usedRecoveryIndex, 1)
+      state.login_challenge = null
     }
 
     clearFailures(ip)
@@ -671,6 +1192,102 @@ export async function handleAuthApi(req: IncomingMessage, res: ServerResponse): 
       user: publicUser(admin),
       recovery_codes_remaining: admin.recovery_hashes.length,
     })
+    return true
+  }
+
+  if (method === 'POST' && pathname === '/api/auth/password-reset/request') {
+    const ip = clientIp(req)
+    if (isRateLimited(ip)) {
+      sendJson(res, 429, { error: 'Too many failed attempts. Try again later.' })
+      return true
+    }
+    if (!mailConfigured) {
+      sendJson(res, 503, { error: 'Email delivery is not configured on this server.' })
+      return true
+    }
+    let body: { email?: string }
+    try {
+      body = await readJsonBody(req)
+    } catch {
+      sendJson(res, 400, { error: 'Invalid request body.' })
+      return true
+    }
+    const email = (body.email ?? '').trim().toLowerCase()
+    if (!EMAIL_RE.test(email)) {
+      sendJson(res, 400, { error: 'Enter a valid work email address.' })
+      return true
+    }
+    const state = readAuthState()
+    if (state?.admin && email === state.admin.email) {
+      const rawToken = randomBytes(32).toString('base64url')
+      const expiresAt = new Date(Date.now() + PASSWORD_RESET_TTL_MS).toISOString()
+      state.password_reset = {
+        token_hash: sha256Hex(rawToken),
+        email: state.admin.email,
+        expires_at: expiresAt,
+      }
+      writeAuthState(state)
+      const resetUrl = `${requestBaseUrl(req)}/?reset=${encodeURIComponent(rawToken)}`
+      try {
+        await sendMail({
+          to: state.admin.email,
+          subject: `Reset your ${brand} password`,
+          text: [
+            `A password reset was requested for your ${brand} administrator account.`,
+            '',
+            'Open this single-use link to choose a new password:',
+            resetUrl,
+            '',
+            `This link expires in 30 minutes (${expiresAt}). If you did not request this, you can ignore this email.`,
+          ].join('\n'),
+        })
+      } catch (err) {
+        state.password_reset = null
+        writeAuthState(state)
+        sendJson(res, 502, {
+          error: err instanceof Error ? err.message : 'Unable to send password reset email.',
+        })
+        return true
+      }
+    }
+    sendJson(res, 200, { ok: true })
+    return true
+  }
+
+  if (method === 'POST' && pathname === '/api/auth/password-reset/confirm') {
+    let body: { token?: string; password?: string }
+    try {
+      body = await readJsonBody(req)
+    } catch {
+      sendJson(res, 400, { error: 'Invalid request body.' })
+      return true
+    }
+    const token = (body.token ?? '').trim()
+    const password = body.password ?? ''
+    if (password.length < MIN_PASSWORD_LEN) {
+      sendJson(res, 400, { error: `Password must be at least ${MIN_PASSWORD_LEN} characters.` })
+      return true
+    }
+    const state = readAuthState()
+    const reset = state?.password_reset
+    if (
+      !state?.admin ||
+      !token ||
+      !reset ||
+      reset.email !== state.admin.email ||
+      Date.parse(reset.expires_at) <= Date.now() ||
+      !timingSafeEqualHex(sha256Hex(token), reset.token_hash)
+    ) {
+      sendJson(res, 400, { error: 'Password reset link is invalid or expired.' })
+      return true
+    }
+    state.admin.password_hash = hashPassword(password)
+    state.password_reset = null
+    state.login_challenge = null
+    state.sessions = []
+    writeAuthState(state)
+    clearSessionCookie(res, req)
+    sendJson(res, 200, { ok: true })
     return true
   }
 

@@ -1,13 +1,16 @@
-// Phase 1 + Phase 2 hosted/container runtime checks (#57, #58):
+// Phase 1 + Phase 2 + Phase 3 hosted/container runtime checks (#57, #58, #59):
 // 1. chromePdfArgs respects REVDESK_CHROME_NO_SANDBOX.
 // 2. bootstrapLibrary initializes blank and demo-seeded git libraries idempotently.
 // 3. Hosted auth primitives: Base32, RFC 6238 TOTP, replay rejection, scrypt password hashing.
-// 4. Standalone server solo, demo, and hosted auth flows (claim bootstrap, TOTP, cookies,
+// 4. Standalone server solo, demo, and hosted TOTP flows (claim bootstrap, TOTP, cookies,
 //    CSRF origin check, logout, recovery login, and persistence across restart).
+// 5. Phase 3 onboarding & recovery: first-boot welcome email (?claim=), email 2FA,
+//    reload-safe /api/auth/setup/pending, Forgot Password (?reset=), operator CLI
+//    (hosted status / reset-mfa), and Solo plan optional 2FA (R4M_PLAN=solo).
 
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -126,9 +129,23 @@ async function runStandalone(envExtra: Record<string, string>) {
     PORT: '0',
     ...envExtra,
   }
-  if (!('REVDESK_HOSTED' in envExtra)) delete env.REVDESK_HOSTED
-  if (!('REVDESK_DEMO_MODE' in envExtra)) delete env.REVDESK_DEMO_MODE
-  if (!('ADMIN_CLAIM_TOKEN' in envExtra)) delete env.ADMIN_CLAIM_TOKEN
+  for (const key of [
+    'REVDESK_HOSTED',
+    'REVDESK_DEMO_MODE',
+    'ADMIN_CLAIM_TOKEN',
+    'ADMIN_EMAIL',
+    'ADMIN_NAME',
+    'R4M_PLAN',
+    'PUBLIC_URL',
+    'REVDESK_MAIL_SINK',
+    'MAIL_PROVIDER',
+    'MAIL_FROM',
+    'SMTP_HOST',
+    'POSTMARK_SERVER_TOKEN',
+    'RESEND_API_KEY',
+  ]) {
+    if (!(key in envExtra)) delete env[key]
+  }
 
   const child = spawn(
     process.execPath,
@@ -189,6 +206,27 @@ function extractSessionCookie(setCookie: string | null): string {
   const match = setCookie.match(/revdesk_session=([^;]+)/)
   assert.ok(match, 'Expected revdesk_session value')
   return `revdesk_session=${match[1]}`
+}
+
+type SinkMail = { at: string; id: string; from: string; to: string; subject: string; text: string }
+
+function readMailSink(sinkFile: string): SinkMail[] {
+  if (!existsSync(sinkFile)) return []
+  return readFileSync(sinkFile, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as SinkMail)
+}
+
+async function waitForMail(sinkFile: string, expectedCount: number): Promise<SinkMail[]> {
+  const deadline = Date.now() + 4_000
+  while (Date.now() < deadline) {
+    const rows = readMailSink(sinkFile)
+    if (rows.length >= expectedCount) return rows
+    await new Promise((r) => setTimeout(r, 40))
+  }
+  throw new Error(`Timed out waiting for ${expectedCount} mail(s) in ${sinkFile}`)
 }
 
 async function checkStandaloneRuntime() {
@@ -503,6 +541,262 @@ async function checkStandaloneRuntime() {
       pass('hosted auth persists across restart and enforces single-use recovery codes')
     } finally {
       await restartedServer.stop()
+    }
+
+    // 5. Phase 3 Team onboarding: first-boot welcome email, reload-safe pending setup,
+    //    email 2FA, Forgot Password, and operator CLI status/reset-mfa.
+    const teamData = path.join(tmp, 'team-tenant', 'library')
+    const teamMailSink = path.join(tmp, 'mail-team.jsonl')
+    const teamServer = await runStandalone({
+      REVDESK_DATA: teamData,
+      REVDESK_HOSTED: '1',
+      R4M_PLAN: 'team',
+      PUBLIC_URL: 'https://tenant.r4manuals.com',
+      ADMIN_EMAIL: 'owner@operator.example',
+      REVDESK_MAIL_SINK: teamMailSink,
+    })
+    try {
+      const mails1 = await waitForMail(teamMailSink, 1)
+      const welcome = mails1[0]
+      assert.equal(welcome.to, 'owner@operator.example')
+      const claimMatch = welcome.text.match(/https:\/\/tenant\.r4manuals\.com\/\?claim=([^\s]+)/)
+      assert.ok(claimMatch, 'Expected welcome email to include ?claim= link')
+      const claimToken = decodeURIComponent(claimMatch[1])
+
+      const teamSess = (await (await fetch(`${teamServer.url}/api/auth/session`)).json()) as {
+        plan: string
+        mail_configured: boolean
+        mfa_optional: boolean
+        claim_configured: boolean
+      }
+      assert.equal(teamSess.plan, 'team')
+      assert.equal(teamSess.mail_configured, true)
+      assert.equal(teamSess.mfa_optional, false)
+      assert.equal(teamSess.claim_configured, true)
+
+      const beginRes = await fetch(`${teamServer.url}/api/auth/setup/begin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          claim_token: claimToken,
+          email: 'owner@operator.example',
+          password: 'team-owner-passphrase',
+          mfa_method: 'email',
+        }),
+      })
+      assert.equal(beginRes.status, 200)
+      const begin = (await beginRes.json()) as { setup_token: string; mfa_method: string }
+      assert.equal(begin.mfa_method, 'email')
+
+      const pendingRes = await fetch(
+        `${teamServer.url}/api/auth/setup/pending?token=${encodeURIComponent(begin.setup_token)}`,
+      )
+      assert.equal(pendingRes.status, 200)
+      const pending = (await pendingRes.json()) as { email: string; mfa_method: string; email_verification: boolean }
+      assert.equal(pending.email, 'owner@operator.example')
+      assert.equal(pending.mfa_method, 'email')
+      assert.equal(pending.email_verification, true)
+
+      const mails2 = await waitForMail(teamMailSink, 2)
+      const verifyCodeMatch = mails2[1].text.match(/\b(\d{6})\b/)
+      assert.ok(verifyCodeMatch, 'Expected 6-digit verification code in setup email')
+
+      const completeRes = await fetch(`${teamServer.url}/api/auth/setup/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ setup_token: begin.setup_token, code: verifyCodeMatch[1] }),
+      })
+      assert.equal(completeRes.status, 200)
+      const complete = (await completeRes.json()) as { recovery_codes: string[] }
+      assert.equal(complete.recovery_codes.length, 8)
+
+      const postSetupSess = (await (await fetch(`${teamServer.url}/api/auth/session`)).json()) as {
+        needs_setup: boolean
+        login_mfa_mode: string | null
+      }
+      assert.equal(postSetupSess.needs_setup, false)
+      assert.equal(postSetupSess.login_mfa_mode, 'email')
+
+      const loginStep1 = await fetch(`${teamServer.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@operator.example', password: 'team-owner-passphrase' }),
+      })
+      assert.equal(loginStep1.status, 200)
+      const challenge = (await loginStep1.json()) as {
+        challenge_required: boolean
+        method: string
+        challenge_token: string
+      }
+      assert.equal(challenge.challenge_required, true)
+      assert.equal(challenge.method, 'email')
+
+      const mails3 = await waitForMail(teamMailSink, 3)
+      const loginCodeMatch = mails3[2].text.match(/\b(\d{6})\b/)
+      assert.ok(loginCodeMatch, 'Expected 6-digit login code in email')
+
+      const loginStep2 = await fetch(`${teamServer.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'owner@operator.example',
+          password: 'team-owner-passphrase',
+          code: loginCodeMatch[1],
+          challenge_token: challenge.challenge_token,
+        }),
+      })
+      assert.equal(loginStep2.status, 200)
+      const teamCookie = extractSessionCookie(loginStep2.headers.get('set-cookie'))
+      assert.equal((await fetch(`${teamServer.url}/api/desk`, { headers: { Cookie: teamCookie } })).status, 200)
+
+      // Forgot Password flow
+      const resetReq = await fetch(`${teamServer.url}/api/auth/password-reset/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@operator.example' }),
+      })
+      assert.equal(resetReq.status, 200)
+      const mails4 = await waitForMail(teamMailSink, 4)
+      const resetMatch = mails4[3].text.match(/https:\/\/tenant\.r4manuals\.com\/\?reset=([^\s]+)/)
+      assert.ok(resetMatch, 'Expected ?reset= link in password reset email')
+
+      const resetConfirm = await fetch(`${teamServer.url}/api/auth/password-reset/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: decodeURIComponent(resetMatch[1]),
+          password: 'brand-new-long-password',
+        }),
+      })
+      assert.equal(resetConfirm.status, 200)
+      assert.equal((await fetch(`${teamServer.url}/api/desk`, { headers: { Cookie: teamCookie } })).status, 401)
+
+      const oldPassLogin = await fetch(`${teamServer.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@operator.example', password: 'team-owner-passphrase' }),
+      })
+      assert.equal(oldPassLogin.status, 401)
+
+      const newPassLogin = await fetch(`${teamServer.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@operator.example', password: 'brand-new-long-password' }),
+      })
+      assert.equal(newPassLogin.status, 200)
+      const newPassPayload = (await newPassLogin.json()) as { challenge_required: boolean }
+      assert.equal(newPassPayload.challenge_required, true)
+
+      // Operator CLI: hosted status & hosted reset-mfa
+      const cliEnv = {
+        ...process.env,
+        REVDESK_DATA: teamData,
+        REVDESK_HOSTED: '1',
+      }
+      const statusRun = spawnSync(
+        process.execPath,
+        ['--experimental-strip-types', path.join(root, 'cli', 'revdesk.ts'), 'hosted', 'status'],
+        { cwd: root, env: cliEnv, encoding: 'utf8' },
+      )
+      assert.equal(statusRun.status, 0)
+      assert.ok(statusRun.stdout.includes('owner@operator.example'))
+      assert.ok(statusRun.stdout.includes('mfa_method: email'))
+
+      const resetMfaRun = spawnSync(
+        process.execPath,
+        ['--experimental-strip-types', path.join(root, 'cli', 'revdesk.ts'), 'hosted', 'reset-mfa'],
+        { cwd: root, env: cliEnv, encoding: 'utf8' },
+      )
+      assert.equal(resetMfaRun.status, 0)
+
+      const postResetLogin = await fetch(`${teamServer.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@operator.example', password: 'brand-new-long-password' }),
+      })
+      assert.equal(postResetLogin.status, 200)
+      const postResetCookie = extractSessionCookie(postResetLogin.headers.get('set-cookie'))
+      assert.equal(
+        (await fetch(`${teamServer.url}/api/desk`, { headers: { Cookie: postResetCookie } })).status,
+        200,
+      )
+      pass('Phase 3 team welcome claim, reload resume, email 2FA, password reset, and operator CLI pass')
+    } finally {
+      await teamServer.stop()
+    }
+
+    // 6. Phase 3 Solo plan: optional 2FA with email verification at claim.
+    const soloHostedData = path.join(tmp, 'solo-hosted-tenant', 'library')
+    const soloMailSink = path.join(tmp, 'mail-solo.jsonl')
+    const soloHostedServer = await runStandalone({
+      REVDESK_DATA: soloHostedData,
+      REVDESK_HOSTED: '1',
+      R4M_PLAN: 'solo',
+      PUBLIC_URL: 'https://solo.r4manuals.com',
+      ADMIN_EMAIL: 'solo@operator.example',
+      REVDESK_MAIL_SINK: soloMailSink,
+    })
+    try {
+      const mails1 = await waitForMail(soloMailSink, 1)
+      assert.ok(!/authenticator app.*required/i.test(mails1[0].text))
+      assert.ok(/optional/i.test(mails1[0].text))
+      const claimMatch = mails1[0].text.match(/https:\/\/solo\.r4manuals\.com\/\?claim=([^\s]+)/)
+      assert.ok(claimMatch, 'Expected ?claim= link in solo welcome email')
+
+      const soloSess = (await (await fetch(`${soloHostedServer.url}/api/auth/session`)).json()) as {
+        plan: string
+        mfa_optional: boolean
+      }
+      assert.equal(soloSess.plan, 'solo')
+      assert.equal(soloSess.mfa_optional, true)
+
+      const beginRes = await fetch(`${soloHostedServer.url}/api/auth/setup/begin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          claim_token: decodeURIComponent(claimMatch[1]),
+          email: 'solo@operator.example',
+          password: 'solo-operator-passphrase',
+          mfa_method: 'none',
+        }),
+      })
+      assert.equal(beginRes.status, 200)
+      const begin = (await beginRes.json()) as { setup_token: string; mfa_method: string }
+      assert.equal(begin.mfa_method, 'none')
+
+      const mails2 = await waitForMail(soloMailSink, 2)
+      const codeMatch = mails2[1].text.match(/\b(\d{6})\b/)
+      assert.ok(codeMatch, 'Expected 6-digit verification code in solo setup email')
+
+      const completeRes = await fetch(`${soloHostedServer.url}/api/auth/setup/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ setup_token: begin.setup_token, code: codeMatch[1] }),
+      })
+      assert.equal(completeRes.status, 200)
+      const complete = (await completeRes.json()) as { recovery_codes: string[] }
+      assert.equal(complete.recovery_codes.length, 0)
+      const cookie = extractSessionCookie(completeRes.headers.get('set-cookie'))
+
+      await fetch(`${soloHostedServer.url}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Cookie: cookie },
+      })
+
+      const loginRes = await fetch(`${soloHostedServer.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'solo@operator.example', password: 'solo-operator-passphrase' }),
+      })
+      assert.equal(loginRes.status, 200)
+      const loginCookie = extractSessionCookie(loginRes.headers.get('set-cookie'))
+      assert.equal(
+        (await fetch(`${soloHostedServer.url}/api/desk`, { headers: { Cookie: loginCookie } })).status,
+        200,
+      )
+      pass('Phase 3 Solo plan supports email verification with optional 2FA')
+    } finally {
+      await soloHostedServer.stop()
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true })

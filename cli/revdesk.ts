@@ -12,6 +12,7 @@ import {
   type IngestApplyResult,
 } from '../server/ingest.ts'
 import { formatReportSummary } from '../server/ingest/report.ts'
+import { hostedAuthStatus, resendWelcomeEmail, resetAdminMfa } from '../server/auth.ts'
 import { bindRemote, libraryInfo, resolveLibraryRoot } from '../server/config.ts'
 import { figureResolver } from '../server/figures.ts'
 import { formatPageRev, type BookLedger } from '../server/ledger.ts'
@@ -64,6 +65,10 @@ async function main(argv: string[]): Promise<number> {
     const report = doctor()
     emit(json, report, formatDoctor)
     return report.ok ? 0 : 5
+  }
+
+  if (cmd === 'hosted') {
+    return runHosted(json, sub, rest)
   }
 
   const repo = new Repo(dataRoot())
@@ -889,6 +894,7 @@ Usage:
   revdesk sync [--json]
 
   revdesk doctor [--json]
+  revdesk hosted status | reset-mfa | resend-welcome [--email <addr>] [--json]
   revdesk config [show]
   revdesk config set remote <url|"">
 
@@ -901,6 +907,50 @@ Usage:
 Exit: 0 ok · 2 validation · 3 not found · 4 not allowed · 5 pipeline
 Data root: ${dataRoot()}  (override with REVDESK_DATA; empty config remote = data/)
 `)
+}
+
+async function runHosted(json: boolean, sub: string | undefined, rest: string[]): Promise<number> {
+  if (!sub || sub === 'status') {
+    const status = hostedAuthStatus()
+    return emit(json, status, formatHostedStatus)
+  }
+  if (sub === 'reset-mfa') {
+    try {
+      const result = resetAdminMfa()
+      return emit(json, result, (r) => `Reset MFA for ${r.email} (mfa_method: ${r.mfa_method})`)
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : 'Unable to reset MFA.')
+      return 2
+    }
+  }
+  if (sub === 'resend-welcome') {
+    const opts = parseOpts(rest)
+    try {
+      const result = await resendWelcomeEmail(opts.email)
+      return emit(json, result, (r) => `Sent welcome claim email to ${r.recipient} (expires ${r.expiresAt})`)
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : 'Unable to resend welcome email.')
+      return 2
+    }
+  }
+  console.error(`Unknown hosted subcommand: ${sub}`)
+  return 2
+}
+
+function formatHostedStatus(status: ReturnType<typeof hostedAuthStatus>): string {
+  const adminLine = status.admin
+    ? `${status.admin.email}  mfa_method: ${status.admin.mfa_method}  recovery_remaining: ${status.admin.recovery_codes_remaining}`
+    : '(unclaimed)'
+  return [
+    `hosted:           ${status.hosted}`,
+    `plan:             ${status.plan}`,
+    `brand:            ${status.brand}`,
+    `mail_configured:  ${status.mail_configured}`,
+    `claim_configured: ${status.claim_configured}`,
+    `admin:            ${adminLine}`,
+    `active_sessions:  ${status.active_sessions}`,
+    `auth_path:        ${status.auth_path}`,
+  ].join('\n')
 }
 
 const code = await main(process.argv.slice(2))

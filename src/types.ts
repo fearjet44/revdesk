@@ -234,7 +234,11 @@ export type AuthUser = {
 export type AuthSession = {
   hosted: boolean
   demo: boolean
+  plan: 'solo' | 'team' | 'demo'
   brand: string
+  mail_configured: boolean
+  mfa_optional: boolean
+  login_mfa_mode: 'totp' | 'email' | 'none' | null
   authenticated: boolean
   needs_setup: boolean
   claim_configured: boolean
@@ -242,22 +246,31 @@ export type AuthSession = {
 }
 
 export type AuthSetupBeginResult = {
-  setup_token: string
-  email: string
-  name: string
-  totp_secret: string
-  otpauth_uri: string
-  issuer: string
+  completed?: boolean
+  user?: AuthUser
+  recovery_codes?: string[]
+  setup_token?: string
+  email?: string
+  name?: string
+  mfa_method: 'totp' | 'email' | 'none'
+  totp_secret?: string
+  otpauth_uri?: string
+  email_verification?: boolean
+  issuer?: string
 }
 
 export type AuthSetupCompleteResult = {
   user: AuthUser
   recovery_codes: string[]
+  mfa_method?: 'totp' | 'email' | 'none'
 }
 
 export type AuthLoginResult = {
-  user: AuthUser
-  recovery_codes_remaining: number
+  challenge_required?: boolean
+  method?: 'email'
+  challenge_token?: string
+  user?: AuthUser
+  recovery_codes_remaining?: number
 }
 
 export type IngestSectionPreview = {

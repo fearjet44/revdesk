@@ -49,11 +49,25 @@ control/instruments/** -text
 control/correspondence/** -text
 `
 
+export type HostedPlan = 'solo' | 'team' | 'demo'
+
 function runtimeFlags(): { hosted: boolean; demo: boolean } {
   return {
     hosted: process.env.REVDESK_HOSTED === '1',
     demo: process.env.REVDESK_DEMO_MODE === '1',
   }
+}
+
+export function hostedPlan(flags: { hosted: boolean; demo: boolean } = runtimeFlags()): HostedPlan {
+  const raw = process.env.R4M_PLAN?.trim().toLowerCase()
+  if (raw === 'solo' || raw === 'team' || raw === 'demo') return raw
+  if (flags.demo) return 'demo'
+  if (flags.hosted) return 'team'
+  return 'solo'
+}
+
+export function publicUrl(): string {
+  return process.env.PUBLIC_URL?.trim().replace(/\/+$/, '') || ''
 }
 
 export function brandName(flags: { hosted: boolean; demo: boolean } = runtimeFlags()): string {

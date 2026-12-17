@@ -1647,6 +1647,43 @@ textarea { min-height: 88px; resize: vertical; }
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
+  align-items: center;
   gap: 8px;
   margin-top: 4px;
+}
+
+.auth-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.auth-check input {
+  width: auto;
+  margin: 0;
+}
+
+.auth-options {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: #0f1319;
+}
+
+.auth-link {
+  margin-right: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--steel);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.auth-link:hover {
+  color: var(--amber);
 }

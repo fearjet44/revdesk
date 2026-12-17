@@ -52,12 +52,29 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   authSession: () => request<AuthSession>('/api/auth/session'),
-  authSetupBegin: (body: { claim_token: string; email: string; password: string; name?: string }) =>
-    request<AuthSetupBeginResult>('/api/auth/setup/begin', { method: 'POST', body: JSON.stringify(body) }),
-  authSetupComplete: (body: { setup_token: string; totp_code: string }) =>
+  authSetupBegin: (body: {
+    claim_token: string
+    email: string
+    password: string
+    name?: string
+    mfa_method?: 'totp' | 'email' | 'none'
+  }) => request<AuthSetupBeginResult>('/api/auth/setup/begin', { method: 'POST', body: JSON.stringify(body) }),
+  authSetupPending: (token: string) =>
+    request<AuthSetupBeginResult>(`/api/auth/setup/pending?token=${encodeURIComponent(token)}`),
+  authSetupComplete: (body: { setup_token: string; code?: string; totp_code?: string }) =>
     request<AuthSetupCompleteResult>('/api/auth/setup/complete', { method: 'POST', body: JSON.stringify(body) }),
-  authLogin: (body: { email: string; password: string; code: string }) =>
+  authLogin: (body: { email: string; password: string; code?: string; challenge_token?: string }) =>
     request<AuthLoginResult>('/api/auth/login', { method: 'POST', body: JSON.stringify(body) }),
+  authPasswordResetRequest: (email: string) =>
+    request<{ ok: boolean }>('/api/auth/password-reset/request', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+  authPasswordResetConfirm: (body: { token: string; password: string }) =>
+    request<{ ok: boolean }>('/api/auth/password-reset/confirm', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   authLogout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST', body: '{}' }),
   desk: () => request<DeskPayload>('/api/desk'),
   launched: (manualId: string) => request<LaunchedStatus>(`/api/launched/${manualId}`),
