@@ -62,9 +62,21 @@ const demo = process.env.REVDESK_DEMO_MODE === '1'
 const appVersion = readAppVersion(appRoot)
 
 if (process.env.REVDESK_DATA?.trim() && (hosted || demo || process.env.REVDESK_BOOTSTRAP === '1')) {
-  bootstrapLibrary(resolveLibraryRoot(appRoot), {
-    demoSource: demo ? path.join(appRoot, 'data') : undefined,
-  })
+  const dataRoot = resolveLibraryRoot(appRoot)
+  try {
+    bootstrapLibrary(dataRoot, {
+      demoSource: demo ? path.join(appRoot, 'data') : undefined,
+    })
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    if (code === 'EACCES' || code === 'EPERM') {
+      console.error(
+        `revdesk: cannot write to ${dataRoot} (${code}). Fix volume ownership once (e.g. \`chown -R node:node ${path.dirname(dataRoot)}\`) and run ops commands as \`node\`, not \`root\`.`,
+      )
+      process.exit(1)
+    }
+    throw err
+  }
 }
 if (hosted) {
   void maybeSendFirstBootWelcome().catch((err: unknown) => {

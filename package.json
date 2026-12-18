@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "build:server": "vite build --config vite.server.config.ts",
+    "build:server": "vite build --config vite.server.config.ts && vite build --config vite.cli.config.ts",
     "serve": "node --experimental-strip-types server/standalone.ts",
     "qs": "bash scripts/revdesk-qs.sh",
     "lint": "oxlint",

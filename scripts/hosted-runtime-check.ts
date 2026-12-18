@@ -1,4 +1,4 @@
-// Phase 1 + Phase 2 + Phase 3 hosted/container runtime checks (#57, #58, #59):
+// Phase 1–4 hosted/container runtime checks (#57, #58, #59, #60):
 // 1. chromePdfArgs respects REVDESK_CHROME_NO_SANDBOX.
 // 2. bootstrapLibrary initializes blank and demo-seeded git libraries idempotently.
 // 3. Hosted auth primitives: Base32, RFC 6238 TOTP, replay rejection, scrypt password hashing.
@@ -10,7 +10,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,6 +23,7 @@ import {
   verifyTotpCode,
 } from '../server/auth.ts'
 import { bootstrapLibrary } from '../server/config.ts'
+import { isRootWriteBlocked, verifyHostedWorkspace } from '../server/hosted.ts'
 import { chromePdfArgs } from '../server/print.ts'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -798,6 +799,193 @@ async function checkStandaloneRuntime() {
     } finally {
       await soloHostedServer.stop()
     }
+
+    // 7. Phase 4: pre-claim DFY .docx staging, first-login visibility, post-claim refusal,
+    //    and `revdesk hosted verify` CLI.
+    const dfyData = path.join(tmp, 'dfy-tenant', 'library')
+    const dfyFixture = path.join(root, 'fixtures', 'ingest', 'samples', 'foobar-gom-practice.docx')
+    const dfyEnv = {
+      ...process.env,
+      REVDESK_DATA: dfyData,
+      REVDESK_HOSTED: '1',
+      ADMIN_CLAIM_TOKEN: 'dfy-claim-secret-token',
+    }
+    const cliEntry = path.join(root, 'cli', 'revdesk.ts')
+
+    // Demo mode refuses staging.
+    const demoStage = spawnSync(
+      process.execPath,
+      ['--experimental-strip-types', cliEntry, 'hosted', 'stage', dfyFixture, '--json'],
+      { cwd: root, env: { ...dfyEnv, REVDESK_DEMO_MODE: '1' }, encoding: 'utf8' },
+    )
+    assert.equal(demoStage.status, 4, `Expected demo stage exit 4, got ${demoStage.status}: ${demoStage.stderr}`)
+
+    // Stage into a fresh unclaimed volume (before the server has ever booted).
+    const stageRun = spawnSync(
+      process.execPath,
+      ['--experimental-strip-types', cliEntry, 'hosted', 'stage', dfyFixture, '--json'],
+      { cwd: root, env: dfyEnv, encoding: 'utf8' },
+    )
+    assert.equal(stageRun.status, 0, `hosted stage failed: ${stageRun.stdout}\n${stageRun.stderr}`)
+    const staged = JSON.parse(stageRun.stdout) as {
+      bootstrapped: boolean
+      ingest: { id: string; sections: number; snapshot: { source_commit: string | null } }
+      verify: { ok: boolean; manuals: number; admin_claimed: boolean }
+    }
+    assert.equal(staged.bootstrapped, true)
+    assert.equal(staged.ingest.id, 'gom')
+    assert.ok(staged.ingest.sections > 0)
+    assert.ok(staged.ingest.snapshot.source_commit, 'Expected staged manual to be committed to git')
+    assert.equal(staged.verify.ok, true)
+    assert.equal(staged.verify.manuals, 1)
+    assert.equal(staged.verify.admin_claimed, false)
+
+    // Verify CLI exit 0 on cleanly staged volume, exit 2 on mismatched uid.
+    const verifyOk = spawnSync(
+      process.execPath,
+      ['--experimental-strip-types', cliEntry, 'hosted', 'verify', '--json'],
+      { cwd: root, env: dfyEnv, encoding: 'utf8' },
+    )
+    assert.equal(verifyOk.status, 0, `hosted verify failed: ${verifyOk.stdout}\n${verifyOk.stderr}`)
+    const verifyPayload = JSON.parse(verifyOk.stdout) as { ok: boolean; manuals: number }
+    assert.equal(verifyPayload.ok, true)
+    assert.equal(verifyPayload.manuals, 1)
+
+    if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+      const wrongUid = String(process.getuid() + 1)
+      const verifyBadUid = spawnSync(
+        process.execPath,
+        ['--experimental-strip-types', cliEntry, 'hosted', 'verify', '--uid', wrongUid, '--json'],
+        { cwd: root, env: dfyEnv, encoding: 'utf8' },
+      )
+      assert.equal(verifyBadUid.status, 2)
+      const badPayload = JSON.parse(verifyBadUid.stdout) as {
+        ok: boolean
+        checks: Array<{ name: string; status: string }>
+      }
+      assert.equal(badPayload.ok, false)
+      assert.equal(badPayload.checks.find((c) => c.name === 'ownership')?.status, 'fail')
+    }
+
+    // Boot server against staged volume: still gated before claim, manual visible immediately after claim.
+    const dfyServer = await runStandalone({
+      REVDESK_DATA: dfyData,
+      REVDESK_HOSTED: '1',
+      ADMIN_CLAIM_TOKEN: 'dfy-claim-secret-token',
+    })
+    try {
+      assert.equal((await fetch(`${dfyServer.url}/api/desk`)).status, 401)
+      const beginRes = await fetch(`${dfyServer.url}/api/auth/setup/begin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          claim_token: 'dfy-claim-secret-token',
+          email: 'chief@dfy.example',
+          password: 'dfy-operator-passphrase',
+        }),
+      })
+      assert.equal(beginRes.status, 200)
+      const begin = (await beginRes.json()) as { setup_token: string; totp_secret: string }
+      const completeRes = await fetch(`${dfyServer.url}/api/auth/setup/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ setup_token: begin.setup_token, totp_code: totpCode(begin.totp_secret) }),
+      })
+      assert.equal(completeRes.status, 200)
+      const cookie = extractSessionCookie(completeRes.headers.get('set-cookie'))
+
+      const deskRes = await fetch(`${dfyServer.url}/api/desk`, { headers: { Cookie: cookie } })
+      assert.equal(deskRes.status, 200)
+      const desk = (await deskRes.json()) as { manuals: Array<{ id: string }> }
+      assert.ok(desk.manuals.some((m) => m.id === 'gom'), 'Expected staged GOM manual on first login')
+
+      // Post-claim stage refused without --allow-claimed.
+      const postClaimStage = spawnSync(
+        process.execPath,
+        ['--experimental-strip-types', cliEntry, 'hosted', 'stage', dfyFixture, '--replace', '--json'],
+        { cwd: root, env: dfyEnv, encoding: 'utf8' },
+      )
+      assert.equal(postClaimStage.status, 4)
+
+      // Post-claim verify still succeeds and reports admin_claimed: true.
+      const postClaimVerify = spawnSync(
+        process.execPath,
+        ['--experimental-strip-types', cliEntry, 'hosted', 'verify', '--json'],
+        { cwd: root, env: dfyEnv, encoding: 'utf8' },
+      )
+      assert.equal(postClaimVerify.status, 0, postClaimVerify.stdout)
+      const postPayload = JSON.parse(postClaimVerify.stdout) as { ok: boolean; admin_claimed: boolean }
+      assert.equal(postPayload.ok, true)
+      assert.equal(postPayload.admin_claimed, true)
+      pass('Phase 4 pre-claim DFY .docx staging, first-login manual visibility, and post-claim guard pass')
+    } finally {
+      await dfyServer.stop()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+function checkHostedVerifyRules() {
+  // Root write guard policy.
+  assert.equal(isRootWriteBlocked(1000, { hosted: true, demo: false, targetOwnerUid: 1000 }), false)
+  assert.equal(isRootWriteBlocked(0, { hosted: true, demo: false, targetOwnerUid: 0 }), true)
+  assert.equal(isRootWriteBlocked(0, { hosted: false, demo: true, targetOwnerUid: 0 }), true)
+  assert.equal(isRootWriteBlocked(0, { hosted: false, demo: false, targetOwnerUid: 1000 }), true)
+  assert.equal(isRootWriteBlocked(0, { hosted: false, demo: false, targetOwnerUid: 0 }), false)
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'revdesk-verify-'))
+  try {
+    const tenant = path.join(tmp, 'tenant')
+    const dataRoot = path.join(tenant, 'library')
+    const authDir = path.join(tenant, '.revdesk-auth')
+    bootstrapLibrary(dataRoot)
+
+    const clean = verifyHostedWorkspace({ dataRoot, authDir })
+    assert.equal(clean.ok, true, JSON.stringify(clean.checks, null, 2))
+    assert.equal(clean.admin_claimed, false)
+
+    // Auth dir inside REVDESK_DATA must fail auth_isolation.
+    const nestedAuth = verifyHostedWorkspace({ dataRoot, authDir: path.join(dataRoot, '.revdesk-auth') })
+    assert.equal(nestedAuth.ok, false)
+    assert.equal(nestedAuth.checks.find((c) => c.name === 'auth_isolation')?.status, 'fail')
+
+    // Stray auth.json inside REVDESK_DATA must fail auth_isolation.
+    const strayAuth = path.join(dataRoot, 'auth.json')
+    writeFileSync(strayAuth, '{}')
+    const withStray = verifyHostedWorkspace({ dataRoot, authDir })
+    assert.equal(withStray.ok, false)
+    assert.equal(withStray.checks.find((c) => c.name === 'auth_isolation')?.status, 'fail')
+    rmSync(strayAuth)
+
+    // Loose auth.json permissions must fail auth_permissions on POSIX.
+    if (process.platform !== 'win32') {
+      mkdirSync(authDir, { recursive: true, mode: 0o700 })
+      const authFile = path.join(authDir, 'auth.json')
+      writeFileSync(authFile, JSON.stringify({ version: 1, signing_key: 'abc', admin: null }), { mode: 0o644 })
+      chmodSync(authFile, 0o644)
+      const loose = verifyHostedWorkspace({ dataRoot, authDir })
+      assert.equal(loose.ok, false)
+      assert.equal(loose.checks.find((c) => c.name === 'auth_permissions')?.status, 'fail')
+      chmodSync(authFile, 0o600)
+      assert.equal(verifyHostedWorkspace({ dataRoot, authDir }).ok, true)
+    }
+
+    // Disallowed/uncommitted file fails git_integrity before claim.
+    const stray = path.join(dataRoot, 'notes.tmp')
+    writeFileSync(stray, 'oops')
+    const dirty = verifyHostedWorkspace({ dataRoot, authDir })
+    assert.equal(dirty.ok, false)
+    assert.equal(dirty.checks.find((c) => c.name === 'git_integrity')?.status, 'fail')
+    rmSync(stray)
+
+    // Missing .git fails git_integrity.
+    rmSync(path.join(dataRoot, '.git'), { recursive: true, force: true })
+    const noGit = verifyHostedWorkspace({ dataRoot, authDir })
+    assert.equal(noGit.ok, false)
+    assert.equal(noGit.checks.find((c) => c.name === 'git_integrity')?.status, 'fail')
+
+    pass('Phase 4 verifyHostedWorkspace catches auth isolation, permissions, git integrity, and root-write policy')
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
@@ -806,5 +994,6 @@ async function checkStandaloneRuntime() {
 checkChromeArgs()
 checkBootstrapLibrary()
 checkAuthPrimitives()
+checkHostedVerifyRules()
 await checkStandaloneRuntime()
 console.log('hosted-runtime-check passed')

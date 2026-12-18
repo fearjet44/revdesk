@@ -13,6 +13,13 @@ import {
 } from '../server/ingest.ts'
 import { formatReportSummary } from '../server/ingest/report.ts'
 import { hostedAuthStatus, resendWelcomeEmail, resetAdminMfa } from '../server/auth.ts'
+import {
+  assertNotRootForWrite,
+  stageHostedManual,
+  verifyHostedWorkspace,
+  type HostedVerifyReport,
+  type StageHostedResult,
+} from '../server/hosted.ts'
 import { bindRemote, libraryInfo, resolveLibraryRoot } from '../server/config.ts'
 import { figureResolver } from '../server/figures.ts'
 import { formatPageRev, type BookLedger } from '../server/ledger.ts'
@@ -31,7 +38,9 @@ import type {
   TrRecord,
 } from '../server/types.ts'
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const ROOT = path.resolve(
+  process.env.REVDESK_APP_ROOT?.trim() || path.join(path.dirname(fileURLToPath(import.meta.url)), '..'),
+)
 let resolvedData: string | null = null
 
 // Resolved on first use: with a bound library this can clone, and doctor must answer before that.
@@ -111,6 +120,7 @@ async function main(argv: string[]): Promise<number> {
       const opts = parseOpts(rest)
       const catalogId = opts.catalog ?? requirePositional(rest, 0, 'catalog id')
       const out = opts.out ? path.resolve(opts.out) : dataRoot()
+      assertNotRootForWrite(out, 'ingest scaffold')
       const result = scaffoldCatalog(catalogId, out)
       return emit(json, result, (row) =>
         [`${row.id}  ${row.sections} sections`, `root ${row.root}`, ...row.files.map((f) => `  ${f}`)].join(
@@ -142,6 +152,7 @@ async function main(argv: string[]): Promise<number> {
       const opts = parseOpts(tokens)
       const file = ingestFileArg(tokens[0], tokens.slice(1), opts)
       const out = opts.out ? path.resolve(opts.out) : dataRoot()
+      assertNotRootForWrite(out, 'ingest')
       const result = await applyIngest(
         {
           file,
@@ -894,7 +905,7 @@ Usage:
   revdesk sync [--json]
 
   revdesk doctor [--json]
-  revdesk hosted status | reset-mfa | resend-welcome [--email <addr>] [--json]
+  revdesk hosted status | verify [--uid N] [--gid N] | stage <file> [--replace] [--accept-gaps] [--allow-claimed] | reset-mfa | resend-welcome [--email <addr>] [--json]
   revdesk config [show]
   revdesk config set remote <url|"">
 
@@ -909,32 +920,99 @@ Data root: ${dataRoot()}  (override with REVDESK_DATA; empty config remote = dat
 `)
 }
 
+function parseIdFlag(raw: string | undefined, flag: string): number | undefined {
+  if (raw === undefined) return undefined
+  if (!/^\d+$/.test(raw.trim())) throw new RepoError(2, `Invalid ${flag} value: ${raw} (expected integer).`)
+  return Number.parseInt(raw.trim(), 10)
+}
+
 async function runHosted(json: boolean, sub: string | undefined, rest: string[]): Promise<number> {
-  if (!sub || sub === 'status') {
-    const status = hostedAuthStatus()
-    return emit(json, status, formatHostedStatus)
+  try {
+    if (!sub || sub === 'status') {
+      const status = hostedAuthStatus()
+      return emit(json, status, formatHostedStatus)
+    }
+    if (sub === 'verify') {
+      const opts = parseOpts(rest)
+      const report = verifyHostedWorkspace({
+        dataRoot: opts.data ? path.resolve(opts.data) : dataRoot(),
+        expectedUid: parseIdFlag(opts.uid, '--uid'),
+        expectedGid: parseIdFlag(opts.gid, '--gid'),
+      })
+      emit(json, report, formatHostedVerify)
+      return report.ok ? 0 : 2
+    }
+    if (sub === 'stage') {
+      const flags = new Set(['--replace', '--accept-gaps', '--allow-claimed'])
+      const tokens = rest.filter((token) => !flags.has(token))
+      const opts = parseOpts(tokens)
+      const file = opts.file ? path.resolve(opts.file) : path.resolve(requirePositional(tokens, 0, 'manual file'))
+      const result = await stageHostedManual({
+        file,
+        dataRoot: opts.data ? path.resolve(opts.data) : dataRoot(),
+        replace: rest.includes('--replace'),
+        acceptGaps: rest.includes('--accept-gaps'),
+        allowClaimed: rest.includes('--allow-claimed'),
+        expectedUid: parseIdFlag(opts.uid, '--uid'),
+        expectedGid: parseIdFlag(opts.gid, '--gid'),
+      })
+      emit(json, result, formatHostedStage)
+      return result.verify.ok ? 0 : 2
+    }
+    if (sub === 'reset-mfa') {
+      assertNotRootForWrite(dataRoot(), 'hosted reset-mfa')
+      try {
+        const result = resetAdminMfa()
+        return emit(json, result, (r) => `Reset MFA for ${r.email} (mfa_method: ${r.mfa_method})`)
+      } catch (err) {
+        if (err instanceof RepoError) throw err
+        throw new RepoError(2, err instanceof Error ? err.message : 'Unable to reset MFA.')
+      }
+    }
+    if (sub === 'resend-welcome') {
+      assertNotRootForWrite(dataRoot(), 'hosted resend-welcome')
+      const opts = parseOpts(rest)
+      try {
+        const result = await resendWelcomeEmail(opts.email)
+        return emit(json, result, (r) => `Sent welcome claim email to ${r.recipient} (expires ${r.expiresAt})`)
+      } catch (err) {
+        if (err instanceof RepoError) throw err
+        throw new RepoError(2, err instanceof Error ? err.message : 'Unable to resend welcome email.')
+      }
+    }
+    throw new RepoError(2, `Unknown hosted subcommand: ${sub}`)
+  } catch (err) {
+    return fail(err, json)
   }
-  if (sub === 'reset-mfa') {
-    try {
-      const result = resetAdminMfa()
-      return emit(json, result, (r) => `Reset MFA for ${r.email} (mfa_method: ${r.mfa_method})`)
-    } catch (err) {
-      console.error(err instanceof Error ? err.message : 'Unable to reset MFA.')
-      return 2
+}
+
+function formatHostedVerify(report: HostedVerifyReport): string {
+  const lines = [
+    `data_root: ${report.data_root}`,
+    `auth_dir:  ${report.auth_dir}`,
+    `owner:     expected ${report.expected_uid ?? '?'}:${report.expected_gid ?? '?'}  running ${report.running_uid ?? '?'}:${report.running_gid ?? '?'}`,
+    `workspace: ${report.admin_claimed ? 'claimed' : 'unclaimed'}  manuals: ${report.manuals}`,
+    '',
+  ]
+  for (const check of report.checks) {
+    const tag = check.status.toUpperCase().padEnd(4)
+    lines.push(`${tag}  ${check.name.padEnd(18)}  ${check.message}`)
+    for (const detail of check.details ?? []) {
+      lines.push(`      - ${detail}`)
     }
   }
-  if (sub === 'resend-welcome') {
-    const opts = parseOpts(rest)
-    try {
-      const result = await resendWelcomeEmail(opts.email)
-      return emit(json, result, (r) => `Sent welcome claim email to ${r.recipient} (expires ${r.expiresAt})`)
-    } catch (err) {
-      console.error(err instanceof Error ? err.message : 'Unable to resend welcome email.')
-      return 2
-    }
-  }
-  console.error(`Unknown hosted subcommand: ${sub}`)
-  return 2
+  return lines.join('\n')
+}
+
+function formatHostedStage(result: StageHostedResult): string {
+  const lines = [
+    result.bootstrapped ? 'Bootstrapped empty hosted library.' : 'Using existing hosted library.',
+    formatIngestApply(result.ingest),
+    '',
+    'VERIFY',
+    formatHostedVerify(result.verify),
+  ]
+  return lines.join('\n')
 }
 
 function formatHostedStatus(status: ReturnType<typeof hostedAuthStatus>): string {

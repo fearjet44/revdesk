@@ -119,6 +119,7 @@ revdesk ingest <docx|pdf|txt> [--practice] [--replace] [--accept-gaps] [--out di
 revdesk ingest apply <docx|pdf|txt> [--practice] [--replace] [--accept-gaps]
 revdesk config [show]
 revdesk config set remote <url|"">
+revdesk hosted status | verify [--uid N] [--gid N] | stage <file> [--replace] [--accept-gaps] [--allow-claimed] | reset-mfa | resend-welcome [--email <addr>] [--json]
 ```
 
 `revdesk git` with any other subcommand exits 2. Tags are cut only by `issue` / `tr issue`.

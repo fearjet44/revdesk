@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-exec node --experimental-strip-types "$ROOT/cli/revdesk.ts" "$@"
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+ROOT="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+if [ -f "$ROOT/cli/revdesk.ts" ]; then
+  exec node --experimental-strip-types "$ROOT/cli/revdesk.ts" "$@"
+fi
+exec node "$ROOT/dist-server/cli.mjs" "$@"
